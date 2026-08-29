@@ -1,0 +1,22 @@
+# Build
+build/
+.gradle/
+# Local env
+local.properties
+# macOS
+**/.DS_Store
+# IDE
+.idea/
+*.iml
+.vscode/
+# Artifacts (publish via Releases)
+*.apk
+*.aab
+*.keystore
+*.jks
+# Working / internal
+*.zip
+**/design_handoff/
+**/*mockup*
+newmascot.png
+openspark_mascot.png
