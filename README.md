@@ -14,6 +14,47 @@ works on any Android device that can emit a `KEYCODE_BUTTON_1` press.
 > warranty). Part of a larger toolkit — see [rabbit-r1-openclaw](https://github.com/mthelpme/rabbit-r1-openclaw)
 > for the full R1 ROM/root/self-hosting setup.
 
+## Features
+
+**The voice loop**
+- 🎙️ **Push-to-talk from a hardware button** — press and hold to talk, release to send. Captured
+  **globally**, even on the lock screen, via an AccessibilityService (it's used *only* to catch the button).
+- 🔁 **Transcribe → gateway → spoken reply**, streamed token-by-token so speech starts as soon as the
+  first sentence lands.
+- ⚡ **Instant feedback** — the "Listening" panel appears ~150 ms after you press.
+- 👀 **Live transcription preview** — on-device **Vosk** shows your words as you speak while a cloud
+  engine produces the accurate final.
+- 🔒 **Lock-screen native** — the panel wakes the display and works over the keyguard; the pop-up panel
+  appears anywhere you hold the button.
+
+**Speech in / out — your choice of engines**
+- **STT:** on-device **Vosk** (offline) · self-hosted **Whisper** · **OpenAI** · **Venice.ai** ·
+  Android SpeechRecognizer / whisperIME.
+- **TTS:** on-device **SherpaTTS** (offline) · self-hosted **Kokoro** · **Venice.ai** (Kokoro, ElevenLabs,
+  xAI, Orpheus, Chatterbox HD — live model/voice pickers) · **ElevenLabs** direct.
+- Speak-aloud or **text-only** mode, mute / stop-speaking, pre-generated audio, and smooth buffering on cellular.
+
+**Conversations**
+- 💬 **Persistent chat page** with a typed-input box for when you'd rather type than talk.
+- 🗂️ **Named, resumable conversations** — switch between threads, rename, and delete (removes it locally
+  and lets the gateway archive the session).
+- 📋 **Long-press any answer** to Copy or Play it again.
+- 🔔 **Async fire-and-forget** — navigate away during a long agent task and get a notification when it finishes.
+
+**Agent & gateway control**
+- 🤖 **Agent picker** — pick from the gateway's live `/v1/models` list.
+- 🧠 **Editable system prompt** with an R1-tuned default (short, spoken, markdown-free replies).
+- 🎚️ **Model override** (`x-openclaw-model`), stable per-device **session** for one continuous
+  conversation, `clawptt` channel labeling, and auto-reconnect.
+
+**Button gestures**
+- **Hold** = talk · **triple-click** = lock the display · **double-click** = reserved for camera vision (coming).
+
+**Rabbit R1 niceties**
+- 🎡 **In-app volume** via the scroll wheel · 🔤 **chat text-size slider** · 🎨 themed openclaw UI.
+- 🔋 **Power saver** — cut all radios when the screen's off, restored on wake or PTT (needs root).
+- Locking dismisses the app cleanly so the clock is visible; the next press starts fresh.
+
 ## Screenshots
 
 <table>
@@ -58,13 +99,6 @@ works on any Android device that can emit a `KEYCODE_BUTTON_1` press.
   servers you trust, and prefer a private network (e.g. Tailscale) for self-hosted endpoints.
 - **On cellular**, network TTS buffers the whole clip before playing (smooth); Wi-Fi streams for
   low latency. Toggle in Settings → Behavior.
-
-## Speech in / out — your choice
-
-- **STT:** on-device **Vosk** (offline) · self-hosted **Whisper** · **OpenAI** · **Venice.ai**
-  (`fal-ai/wizper`, etc.) · Android SpeechRecognizer/whisperIME.
-- **TTS:** on-device **SherpaTTS** (offline) · self-hosted **Kokoro** · **Venice.ai** (Kokoro,
-  ElevenLabs, xAI, Orpheus, Chatterbox HD — with live model/voice pickers) · **ElevenLabs** direct.
 
 ## Install
 
