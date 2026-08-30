@@ -69,6 +69,7 @@ class ConversationActivity : AppCompatActivity() {
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(c: Context?, i: Intent?) {
             if (i == null) return
+            if (i.getBooleanExtra("finishUi", false)) { finish(); return }      // lock gesture: leave for the clock
             if (i.getBooleanExtra("done", false)) { onTurnAborted(); return }  // clear live state, don't dismiss
             onState(
                 i.getStringExtra("phase") ?: "",
@@ -82,7 +83,9 @@ class ConversationActivity : AppCompatActivity() {
     override fun onCreate(s: Bundle?) {
         super.onCreate(s)
         cfg = Config(this)
-        // Show over the lock screen so a continuation/hand-off lands here without unlocking.
+        // Show over the lock screen so a continuation/hand-off lands here without unlocking. The explicit
+        // lock gesture (triple-click PTT) tells us to finish (see the receiver's "finishUi") so locking
+        // reveals the clock and the next PTT press starts fresh at the listening panel.
         if (Build.VERSION.SDK_INT >= 27) { setShowWhenLocked(true); setTurnScreenOn(true) }
         window.statusBarColor = C(R.color.oc_bg)
         window.navigationBarColor = C(R.color.oc_bg)

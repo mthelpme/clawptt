@@ -161,7 +161,11 @@ class PttService : Service() {
 
     /** Triple-click the side button → lock the display (via the accessibility service's global action). */
     private fun lockDisplay() {
-        android.util.Log.i("ClawPTT", "triple-click → lock display")
+        // Tear down any visible ClawPTT UI first: finish the chat page ("finishUi") and cancel/dismiss the
+        // panel + stop any speech (onCancel → done). Then lock — so the clock is visible and the next PTT
+        // press starts fresh at the listening panel instead of landing back on the chat page.
+        sendBroadcast(Intent(ACTION_STATE).setPackage(packageName).putExtra("finishUi", true))
+        onCancel()
         PttAccessibilityService.lockScreen()
     }
 
