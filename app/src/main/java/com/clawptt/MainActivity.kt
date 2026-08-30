@@ -129,6 +129,11 @@ class MainActivity : AppCompatActivity() {
             edit("Underlying model (x-openclaw-model)", cfg.underlyingModel, false) { cfg.underlyingModel = it.trim(); render() }
         })
         content.addView(gap(10))
+        content.addView(valueRow("System prompt", cfg.systemPrompt.let { if (it.length > 72) it.take(72).trimEnd() + "…" else it }) {
+            edit("System prompt", cfg.systemPrompt, false, multiline = true) { cfg.systemPrompt = it.trim(); render() }
+        })
+        content.addView(hint("How the agent should answer. Default is tuned for short, spoken replies on the R1. Clear the box to restore the default."))
+        content.addView(gap(10))
         content.addView(toggleRow("Auto-reconnect", "Retry on wake", cfg.autoReconnect) { cfg.autoReconnect = it })
 
         sectionHeader("Speech to text")
@@ -566,8 +571,8 @@ class MainActivity : AppCompatActivity() {
     private fun host(url: String) = url.removePrefix("https://").removePrefix("http://").trimEnd('/')
 
     // ---------- actions ----------
-    private fun edit(title: String, current: String, password: Boolean, onSave: (String) -> Unit) =
-        Dialogs.input(this, title, current, password, onSave)
+    private fun edit(title: String, current: String, password: Boolean, multiline: Boolean = false, onSave: (String) -> Unit) =
+        Dialogs.input(this, title, current, password, multiline, onSave)
 
     private fun testConnection() {
         connText.text = "Testing…"; connDot.background = Ui.pill(C(R.color.oc_text_quaternary))

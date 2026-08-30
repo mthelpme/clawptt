@@ -46,8 +46,10 @@ class Config(context: Context) {
         set(v) = prefs.edit().putString("underlyingModel", v).apply()
 
     var systemPrompt: String
-        get() = prefs.getString("systemPrompt", "You are a helpful voice assistant. Keep replies concise and speakable.")!!
-        set(v) = prefs.edit().putString("systemPrompt", v).apply()
+        // Anyone still on a superseded built-in default (never customized) is migrated to the current one.
+        get() = prefs.getString("systemPrompt", DEFAULT_SYSTEM_PROMPT)!!
+            .let { if (it.isBlank() || it in LEGACY_SYSTEM_PROMPTS) DEFAULT_SYSTEM_PROMPT else it }
+        set(v) = prefs.edit().putString("systemPrompt", v.ifBlank { DEFAULT_SYSTEM_PROMPT }).apply()
 
     var sttMode: SttMode
         get() = SttMode.valueOf(prefs.getString("sttMode", SttMode.VOSK.name)!!)
@@ -193,5 +195,25 @@ class Config(context: Context) {
 
     fun newConversation() {
         prefs.edit().putString("sessionKey", "rabbit-r1:${java.util.UUID.randomUUID()}").apply()
+    }
+
+    companion object {
+        /** Default system prompt — tuned for OpenClaw on the Rabbit R1: tiny screen, push-to-talk in,
+         *  text-to-speech out, so replies must be short and speakable. Editable in Settings. */
+        const val DEFAULT_SYSTEM_PROMPT =
+            "You are the voice assistant on a Rabbit R1 — a tiny handheld with a small screen, spoken to " +
+            "by push-to-talk and answering out loud through text-to-speech, connected to an OpenClaw agent. " +
+            "Keep replies short, direct, and conversational: usually 1–3 sentences, never more than you'd " +
+            "comfortably say out loud. Lead with the answer, then stop. Skip preamble, filler, and sign-offs. " +
+            "Do not use markdown, headings, bullet lists, tables, code blocks, emoji, or URLs unless the user " +
+            "explicitly asks — everything you write is read aloud. Write numbers, units, and symbols the way " +
+            "they should be spoken. If a complete answer would be long, give the key point first and offer to " +
+            "go deeper. Ask a brief clarifying question only when you genuinely cannot proceed without one."
+
+        /** Old built-in defaults. A saved prompt matching one of these is an un-customized leftover and
+         *  is transparently upgraded to [DEFAULT_SYSTEM_PROMPT]. */
+        private val LEGACY_SYSTEM_PROMPTS = setOf(
+            "You are a helpful voice assistant. Keep replies concise and speakable."
+        )
     }
 }

@@ -124,7 +124,7 @@ object Dialogs {
     }
 
     /** Title + text field + Cancel / Save. */
-    fun input(ctx: Context, title: String, current: String, password: Boolean, onSave: (String) -> Unit) {
+    fun input(ctx: Context, title: String, current: String, password: Boolean, multiline: Boolean = false, onSave: (String) -> Unit) {
         val (dlg, col) = shell(ctx)
         col.addView(titleView(ctx, title))
         val field = EditText(ctx).apply {
@@ -132,8 +132,12 @@ object Dialogs {
             setTextColor(C(ctx, R.color.oc_text)); setHintTextColor(C(ctx, R.color.oc_text_tertiary))
             background = Ui.card(ctx, C(ctx, R.color.oc_bg), 10f).apply { setStroke(dp(ctx, 1.5f), C(ctx, R.color.oc_stroke)) }
             setPadding(dp(ctx, 14f), dp(ctx, 12f), dp(ctx, 14f), dp(ctx, 12f))
-            inputType = if (password) InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-                        else InputType.TYPE_CLASS_TEXT
+            inputType = when {
+                password  -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                multiline -> InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+                else      -> InputType.TYPE_CLASS_TEXT
+            }
+            if (multiline) { gravity = Gravity.TOP or Gravity.START; minLines = 5; maxLines = 12; isVerticalScrollBarEnabled = true }
             setSelection(current.length)
         }
         col.addView(field, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(ctx, 6f) })

@@ -45,7 +45,11 @@ class PttService : Service() {
         private const val CHANNEL_REPLY = "clawptt_replies"
         private const val NOTIF_ID = 42
         private const val NOTIF_REPLY_ID = 43
-        private const val HOLD_THRESHOLD_MS = 250L    // tap-vs-hold decision (multi-click gestures live under this)
+        // Tap-vs-hold cutoff. Must sit ABOVE a natural single click: measured triple-clicks show
+        // individual presses of ~280-500ms, so 250ms was misreading a slow click as a hold and
+        // committing a talk-turn mid-triple-click (the "reverts to old behavior" bug). A real
+        // hold-to-talk lasts well over a second, so 600ms cleanly separates the two.
+        private const val HOLD_THRESHOLD_MS = 600L
         private const val LISTEN_UI_DELAY_MS = 150L   // show the listening screen this fast for a hold (feels instant)
         private const val MULTI_CLICK_WINDOW_MS = 450L // max gap between quick taps in a multi-click gesture
         private const val READ_TIMEOUT_MS = 30000L    // how long the reply stays up to read
@@ -168,20 +172,44 @@ class PttService : Service() {
     private fun onDown() {
         if (state == State.SPEAKING) { onMute(); return }   // stop speech but keep the text up
         if (state != State.IDLE || armed) return
-        // Open the mic IMMEDIATELY so the first word isn't clipped (the mic HAL also needs a moment to
-        // warm up, so any extra delay here loses the opening word). A quick tap / multi-click discards
-        // this capture in onUp.
-        try { if (usingRecognizer) srStt.start() else stt.start() }
-        catch (e: Exception) { flash("⚠️  ${e.message}"); return }
         armed = true; listeningShown = false
         snapPhase = lastPhase; snapBody = lastBody; snapRecap = lastTranscript   // to restore if it's only a tap
+        // Open the mic OFF the main thread. AudioRecord open on this device's VOICE_RECOGNITION source
+        // takes ~300-400ms; doing it on the main thread stalls our accessibility key-event verdicts, so a
+        // rapid multi-click's later presses time out and leak to the launcher (Android fallback-key →
+        // it "selects" and launches the highlighted app). The worker is single-threaded, so this start
+        // stays ordered ahead of the matching cancel / stopAndTranscribe. Capture still begins the moment
+        // startRecording() runs, so the first word isn't clipped.
+        if (usingRecognizer) {
+            // SpeechRecognizer must be driven from the main thread — it's lighter than AudioRecord anyway.
+            try { srStt.start() } catch (e: Exception) { onMicStartFailed(e); return }
+        } else {
+            worker.execute { runCatching { stt.start() }.onFailure { e -> main.post { onMicStartFailed(e) } } }
+        }
         main.postDelayed(showListeningRunnable, LISTEN_UI_DELAY_MS)   // show listening fast for a hold…
         main.postDelayed(startTurnRunnable, HOLD_THRESHOLD_MS)        // …but keep the tap/multi-click decision here
     }
 
+    /** Mic failed to open (permissions, model missing, device busy). Undo the armed press cleanly. */
+    private fun onMicStartFailed(e: Throwable) {
+        if (!armed && state != State.LISTENING) return
+        armed = false
+        main.removeCallbacks(showListeningRunnable); main.removeCallbacks(startTurnRunnable)
+        if (listeningShown) restorePriorUi()
+        flash("⚠️  ${e.message}")
+    }
+
+    /** Discard the in-progress capture (tap / cancel). Serialized on the worker for the AudioRecord path. */
+    private fun cancelMic() {
+        if (usingRecognizer) runCatching { srStt.cancel() }
+        else worker.execute { runCatching { stt.cancel() } }
+    }
+
     /** Optimistically show the listening screen before the hold is confirmed, so a follow-up hold feels instant. */
     private fun showListening() {
-        if (!armed) return
+        // Don't flash the listening screen once we're clearly in a multi-click streak (a prior click is
+        // already counted) — only a genuine first press / hold should surface it.
+        if (!armed || clickCount > 0) return
         listeningShown = true
         if (!attached) showPanel()
         ui(State.LISTENING, "LISTENING", "🎙️  Listening…", "")
@@ -202,7 +230,7 @@ class PttService : Service() {
         main.removeCallbacks(showListeningRunnable)
         clickCount = 0; main.removeCallbacks(clickResolveRunnable)   // a hold cancels any pending multi-click
         if (!cfg.isConfigured) {
-            runCatching { if (usingRecognizer) srStt.cancel() else stt.cancel() }   // discard the early capture
+            cancelMic()   // discard the early capture
             if (listeningShown) restorePriorUi()
             flash("⚠️  Set gateway URL + token in ClawPTT"); return
         }
@@ -219,7 +247,7 @@ class PttService : Service() {
             // discard the capture, and count the tap toward a multi-click gesture (2 = vision, 3 = lock).
             armed = false
             main.removeCallbacks(showListeningRunnable); main.removeCallbacks(startTurnRunnable)
-            runCatching { if (usingRecognizer) srStt.cancel() else stt.cancel() }
+            cancelMic()
             if (listeningShown) restorePriorUi()   // undo the optimistic listening screen (medium tap)
             clickCount++
             main.removeCallbacks(clickResolveRunnable)
@@ -391,7 +419,7 @@ class PttService : Service() {
             // LISTENING: safe to hard-stop capture. THINKING: don't touch file-STT mid-transcribe
             // (avoids a recognizer.close() race) — the gen guard drops its result; just cancel any
             // recognizer + gateway call. SPEAKING: cancel the stream and stop audio.
-            State.LISTENING -> if (usingRecognizer) srStt.cancel() else stt.cancel()
+            State.LISTENING -> cancelMic()
             State.THINKING -> { if (usingRecognizer) srStt.cancel(); gateway.cancel() }
             State.SPEAKING -> { gateway.cancel(); tts.stop() }
             else -> {}
