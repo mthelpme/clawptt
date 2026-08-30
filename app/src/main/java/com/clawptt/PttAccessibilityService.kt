@@ -31,6 +31,7 @@ class PttAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        instance = this
         runCatching {
             registerReceiver(screenReceiver, IntentFilter().apply {
                 addAction(Intent.ACTION_SCREEN_OFF)
@@ -46,11 +47,17 @@ class PttAccessibilityService : AccessibilityService() {
             KeyEvent.ACTION_DOWN -> {
                 // Ignore auto-repeat while held.
                 if (event.repeatCount == 0) {
-                    AirplaneManager.onUserActive(this)   // restore radios before the turn needs the network
-                    send(PttService.ACTION_PTT_DOWN)
+                    // Open the mic ASAP: call the running service directly (same process) — no intent
+                    // round-trip. Only fall back to the intent if the service isn't up yet.
+                    val svc = PttService.instance
+                    if (svc != null) svc.dispatchDown() else send(PttService.ACTION_PTT_DOWN)
+                    AirplaneManager.onUserActive(this)   // radio restore for the later network call
                 }
             }
-            KeyEvent.ACTION_UP -> send(PttService.ACTION_PTT_UP)
+            KeyEvent.ACTION_UP -> {
+                val svc = PttService.instance
+                if (svc != null) svc.dispatchUp() else send(PttService.ACTION_PTT_UP)
+            }
         }
         return true
     }
@@ -64,6 +71,17 @@ class PttAccessibilityService : AccessibilityService() {
     override fun onInterrupt() {}
     override fun onDestroy() {
         super.onDestroy()
+        if (instance === this) instance = null
         runCatching { unregisterReceiver(screenReceiver) }
+    }
+
+    companion object {
+        @Volatile private var instance: PttAccessibilityService? = null
+
+        /** Lock the screen (triple-click PTT). Uses the accessibility global action — no device admin. */
+        fun lockScreen() {
+            val svc = instance ?: return
+            runCatching { svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN) }
+        }
     }
 }

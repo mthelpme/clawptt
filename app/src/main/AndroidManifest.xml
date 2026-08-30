@@ -62,6 +62,7 @@
             android:name=".PttActivity"
             android:exported="false"
             android:launchMode="singleTop"
+            android:taskAffinity="com.clawptt.panel"
             android:excludeFromRecents="true"
             android:showWhenLocked="true"
             android:turnScreenOn="true"

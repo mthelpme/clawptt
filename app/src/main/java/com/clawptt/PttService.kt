@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.widget.RemoteViews
+import android.widget.Toast
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -23,6 +24,10 @@ import java.util.concurrent.Executors
 class PttService : Service() {
 
     companion object {
+        // Live instance so the accessibility service can drive PTT directly (same process) instead of
+        // bouncing button-down through a startForegroundService intent — that round-trip cost ~85ms,
+        // which clipped the first word.
+        @Volatile var instance: PttService? = null
         const val ACTION_PTT_DOWN = "com.clawptt.PTT_DOWN"
         const val ACTION_PTT_UP = "com.clawptt.PTT_UP"
         const val ACTION_CANCEL = "com.clawptt.CANCEL"
@@ -40,7 +45,9 @@ class PttService : Service() {
         private const val CHANNEL_REPLY = "clawptt_replies"
         private const val NOTIF_ID = 42
         private const val NOTIF_REPLY_ID = 43
-        private const val HOLD_THRESHOLD_MS = 250L    // must hold this long before listening starts
+        private const val HOLD_THRESHOLD_MS = 250L    // tap-vs-hold decision (multi-click gestures live under this)
+        private const val LISTEN_UI_DELAY_MS = 150L   // show the listening screen this fast for a hold (feels instant)
+        private const val MULTI_CLICK_WINDOW_MS = 450L // max gap between quick taps in a multi-click gesture
         private const val READ_TIMEOUT_MS = 30000L    // how long the reply stays up to read
     }
 
@@ -65,7 +72,12 @@ class PttService : Service() {
     @Volatile private var cachedAudio: java.io.File? = null
     private fun isNetworkTts() = cfg.ttsMode == Config.TtsMode.KOKORO ||
         cfg.ttsMode == Config.TtsMode.ELEVENLABS || cfg.ttsMode == Config.TtsMode.VENICE
+    private var clickCount = 0                       // quick taps accumulating toward a multi-click gesture
+    @Volatile private var listeningShown = false    // optimistic listening screen up (revert if it's only a tap)
+    private var snapPhase = ""; private var snapBody = ""; private var snapRecap = ""   // UI to restore on a tap
+    private val showListeningRunnable = Runnable { showListening() }
     private val startTurnRunnable = Runnable { startTurn() }
+    private val clickResolveRunnable = Runnable { resolveClicks() }
     private val dismissRunnable = Runnable { done() }
 
     private lateinit var cfg: Config
@@ -80,8 +92,13 @@ class PttService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        instance = this
         cfg = Config(this)
-        stt = SttEngine(this, cfg)
+        stt = SttEngine(this, cfg).apply {
+            // Live on-device Vosk preview (Vosk mode, or alongside a cloud/file Whisper engine).
+            onPartial = { p -> main.post { if (state == State.LISTENING) ui(State.LISTENING, "LISTENING", "🎙️  Listening…", "“$p”") } }
+            if (cfg.livePreview) prewarm()
+        }
         gateway = GatewayClient(cfg)
         tts = TtsEngine(this, cfg).also { it.init() }
         tts.onDone = { main.post { if (state == State.SPEAKING) enterRead() } }
@@ -122,30 +139,93 @@ class PttService : Service() {
         handleTranscript(t, turnId)
     }
 
+    /** Fired once the quiet window passes with no further tap — act on the accumulated click count. */
+    private fun resolveClicks() {
+        val n = clickCount; clickCount = 0
+        when (n) {
+            2 -> onDoubleClick()   // reserved: camera vision mode
+            3 -> lockDisplay()
+            // 1 (single tap) and 4+ : no-op
+        }
+    }
+
+    /** Double-click the side button. Reserved for camera vision mode (wired when that lands). */
+    private fun onDoubleClick() {
+        android.util.Log.i("ClawPTT", "double-click detected (vision mode not yet implemented)")
+        main.post { Toast.makeText(this, "Vision mode — coming soon", Toast.LENGTH_SHORT).show() }
+    }
+
+    /** Triple-click the side button → lock the display (via the accessibility service's global action). */
+    private fun lockDisplay() {
+        android.util.Log.i("ClawPTT", "triple-click → lock display")
+        PttAccessibilityService.lockScreen()
+    }
+
+    /** Called directly by the accessibility service (same process) for minimal press→mic latency. */
+    fun dispatchDown() { if (Looper.myLooper() == Looper.getMainLooper()) onDown() else main.post { onDown() } }
+    fun dispatchUp() { if (Looper.myLooper() == Looper.getMainLooper()) onUp() else main.post { onUp() } }
+
     private fun onDown() {
         if (state == State.SPEAKING) { onMute(); return }   // stop speech but keep the text up
         if (state != State.IDLE || armed) return
-        if (!cfg.isConfigured) { flash("⚠️  Set gateway URL + token in ClawPTT"); return }
-        armed = true
-        main.postDelayed(startTurnRunnable, HOLD_THRESHOLD_MS)
+        // Open the mic IMMEDIATELY so the first word isn't clipped (the mic HAL also needs a moment to
+        // warm up, so any extra delay here loses the opening word). A quick tap / multi-click discards
+        // this capture in onUp.
+        try { if (usingRecognizer) srStt.start() else stt.start() }
+        catch (e: Exception) { flash("⚠️  ${e.message}"); return }
+        armed = true; listeningShown = false
+        snapPhase = lastPhase; snapBody = lastBody; snapRecap = lastTranscript   // to restore if it's only a tap
+        main.postDelayed(showListeningRunnable, LISTEN_UI_DELAY_MS)   // show listening fast for a hold…
+        main.postDelayed(startTurnRunnable, HOLD_THRESHOLD_MS)        // …but keep the tap/multi-click decision here
     }
 
-    /** Fires only if still held past the threshold (a real hold, not a tap). */
+    /** Optimistically show the listening screen before the hold is confirmed, so a follow-up hold feels instant. */
+    private fun showListening() {
+        if (!armed) return
+        listeningShown = true
+        if (!attached) showPanel()
+        ui(State.LISTENING, "LISTENING", "🎙️  Listening…", "")
+    }
+
+    /** Revert the optimistic listening screen to whatever was showing before the press (it was only a tap). */
+    private fun restorePriorUi() {
+        listeningShown = false
+        when (snapPhase) {
+            "SPEAKING", "READ" -> answerBroadcast(snapPhase, snapBody)   // re-show the answer screen + its recap
+            else -> ui(State.IDLE, "IDLE", "", "")                       // ready screen / nothing meaningful
+        }
+    }
+
+    /** Fires only if still held past the threshold (a real hold, not a tap). Capture began in onDown. */
     private fun startTurn() {
         armed = false
+        main.removeCallbacks(showListeningRunnable)
+        clickCount = 0; main.removeCallbacks(clickResolveRunnable)   // a hold cancels any pending multi-click
+        if (!cfg.isConfigured) {
+            runCatching { if (usingRecognizer) srStt.cancel() else stt.cancel() }   // discard the early capture
+            if (listeningShown) restorePriorUi()
+            flash("⚠️  Set gateway URL + token in ClawPTT"); return
+        }
         turnId++                          // begin a new turn; orphans any prior in-flight worker
         main.removeCallbacks(dismissRunnable)
-        try {
-            if (usingRecognizer) srStt.start() else stt.start()
-            // Conversation page renders inline. Otherwise: first turn -> quick pop-up panel;
-            // a follow-up (continuing the conversation) opens the full chat page.
-            if (!attached) { if (turnsThisSession >= 1) openChat() else showPanel() }
-            ui(State.LISTENING, "LISTENING", "🎙️  Listening…", "")
-        } catch (e: Exception) { flash("⚠️  ${e.message}") }
+        // The listening screen is usually already up (shown at LISTEN_UI_DELAY_MS); show it now if not.
+        if (!listeningShown) { if (!attached) showPanel(); ui(State.LISTENING, "LISTENING", "🎙️  Listening…", "") }
+        listeningShown = false
     }
 
     private fun onUp() {
-        if (armed) { armed = false; main.removeCallbacks(startTurnRunnable); return }  // tap
+        if (armed) {
+            // Released before the hold threshold → a quick tap. Cancel the pending mic-open + listening UI,
+            // discard the capture, and count the tap toward a multi-click gesture (2 = vision, 3 = lock).
+            armed = false
+            main.removeCallbacks(showListeningRunnable); main.removeCallbacks(startTurnRunnable)
+            runCatching { if (usingRecognizer) srStt.cancel() else stt.cancel() }
+            if (listeningShown) restorePriorUi()   // undo the optimistic listening screen (medium tap)
+            clickCount++
+            main.removeCallbacks(clickResolveRunnable)
+            main.postDelayed(clickResolveRunnable, MULTI_CLICK_WINDOW_MS)
+            return
+        }
         if (state != State.LISTENING) return
         val gen = turnId
         ui(State.THINKING, "THINKING", "⏳  Thinking…", "")
@@ -448,9 +528,11 @@ class PttService : Service() {
     }
 
     override fun onDestroy() {
+        instance = null
         main.removeCallbacks(dismissRunnable)
         tts.shutdown()
         runCatching { srStt.destroy() }
+        runCatching { stt.release() }
         super.onDestroy()
     }
 

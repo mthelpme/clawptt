@@ -31,10 +31,36 @@ class SttEngine(private val ctx: Context, private val cfg: Config) {
 
     @Volatile private var recording = false
     private var recordThread: Thread? = null
+    private var voskThread: Thread? = null
+    private val voskQueue = java.util.concurrent.LinkedBlockingQueue<ByteArray>()   // capture → Vosk hand-off
     private val pcm = ByteArrayOutputStream()
 
-    private var voskModel: Model? = null
+    private val modelLock = Any()
+    @Volatile private var voskModel: Model? = null   // cached across turns (heavy to load); prewarm sets it off-thread
     private var recognizer: Recognizer? = null
+    @Volatile private var lastPartial = ""
+
+    /** Live partial transcript from the on-device Vosk recognizer (Vosk mode, or cloud-mode preview). */
+    var onPartial: ((String) -> Unit)? = null
+
+    /** Lazily load + cache the Vosk model (once). Returns null if the model isn't installed. */
+    private fun ensureModel(): Model? {
+        if (!isVoskModelReady(ctx)) return null
+        synchronized(modelLock) {
+            if (voskModel == null) voskModel = Model(modelDir(ctx).absolutePath)
+            return voskModel
+        }
+    }
+
+    /** Pre-load the model in the background so the first live-preview turn isn't delayed/clipped. */
+    fun prewarm() { if (voskModel == null && isVoskModelReady(ctx)) Thread { runCatching { ensureModel() } }.start() }
+
+    fun release() {
+        synchronized(modelLock) {
+            runCatching { recognizer?.close() }; runCatching { voskModel?.close() }
+            recognizer = null; voskModel = null
+        }
+    }
 
     // Explicit generous timeouts. Only setting callTimeout left OkHttp's 10s default read/write
     // timeouts in force, which is too short for self-hosted Whisper over cellular (slow audio
@@ -48,12 +74,12 @@ class SttEngine(private val ctx: Context, private val cfg: Config) {
 
     fun start() {
         if (recording) return
-        pcm.reset()
-        if (cfg.sttMode == Config.SttMode.VOSK) {
-            if (!isVoskModelReady(ctx)) throw RuntimeException("Vosk model not installed (Settings → Download model)")
-            voskModel = Model(modelDir(ctx).absolutePath)
-            recognizer = Recognizer(voskModel, SAMPLE_RATE.toFloat())
-        }
+        pcm.reset(); lastPartial = ""
+        val isVosk = cfg.sttMode == Config.SttMode.VOSK
+        if (isVosk && !isVoskModelReady(ctx)) throw RuntimeException("Vosk model not installed (Settings → Download model)")
+        // Open the mic FIRST. The Vosk recognizer/model setup (~100-300ms) must NOT run before
+        // startRecording, or it delays the mic and clips the first word. The AudioRecord's own buffer
+        // holds audio from startRecording until the reader thread drains it, so nothing is lost.
         val minBuf = AudioRecord.getMinBufferSize(
             SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
         )
@@ -64,13 +90,35 @@ class SttEngine(private val ctx: Context, private val cfg: Config) {
         )
         recording = true
         rec.startRecording()
+        // Now build the live recognizer. Vosk mode: it's the transcriber (load the model). Cloud modes:
+        // it's only a live preview — use the pre-warmed model if ready, never block the mic for it.
+        val previewWanted = cfg.livePreview && cfg.sttMode != Config.SttMode.SPEECH_RECOGNIZER
+        val model = if (isVosk) ensureModel() else voskModel
+        voskQueue.clear()
+        if ((isVosk || previewWanted) && model != null) {
+            recognizer = Recognizer(model, SAMPLE_RATE.toFloat())
+            // Vosk runs on ITS OWN thread, fed by a queue — so its (heavy) processing can never stall
+            // the mic reader and drop samples. That dropping was corrupting the WAV sent to Venice.
+            voskThread = Thread {
+                val r = recognizer ?: return@Thread
+                while (recording || voskQueue.isNotEmpty()) {
+                    val chunk = voskQueue.poll(100, java.util.concurrent.TimeUnit.MILLISECONDS) ?: continue
+                    runCatching {
+                        r.acceptWaveForm(chunk, chunk.size)
+                        val p = JSONObject(r.partialResult).optString("partial", "").trim()
+                        if (p.isNotEmpty() && p != lastPartial) { lastPartial = p; onPartial?.invoke(p) }
+                    }
+                }
+            }.also { it.start() }
+        }
         recordThread = Thread {
-            val buf = ByteArray(bufSize)
+            val buf = ByteArray(maxOf(minBuf, SAMPLE_RATE / 5))   // ~100ms reads
+            val feedVosk = recognizer != null
             while (recording) {
                 val n = rec.read(buf, 0, buf.size)
                 if (n > 0) {
-                    pcm.write(buf, 0, n)
-                    recognizer?.acceptWaveForm(buf, n)
+                    pcm.write(buf, 0, n)                          // capture is the ONLY work here — stays real-time
+                    if (feedVosk) voskQueue.offer(buf.copyOf(n))  // hand off to the Vosk thread (copy: buf is reused)
                 }
             }
             runCatching { rec.stop() }; rec.release()
@@ -81,21 +129,27 @@ class SttEngine(private val ctx: Context, private val cfg: Config) {
     fun cancel() {
         recording = false
         recordThread?.join(2000); recordThread = null
-        runCatching { recognizer?.close() }; runCatching { voskModel?.close() }
-        recognizer = null; voskModel = null
-        pcm.reset()
+        voskQueue.clear(); voskThread?.join(2000); voskThread = null   // stop the preview before closing r
+        runCatching { recognizer?.close() }; recognizer = null   // keep the cached model
+        lastPartial = ""; pcm.reset()
     }
 
     /** Blocking; call off the main thread. */
     fun stopAndTranscribe(): String {
         recording = false
-        recordThread?.join(4000); recordThread = null
+        recordThread?.join(4000); recordThread = null   // capture done — pcm now holds the full clip
+        val isVosk = cfg.sttMode == Config.SttMode.VOSK
+        if (!isVosk) voskQueue.clear()                   // cloud preview: abandon the backlog, exit fast
+        voskThread?.join(4000); voskThread = null        // Vosk mode: drains the queue → complete finalResult
+        val r = recognizer; recognizer = null            // safe to close now: the Vosk thread has stopped
+        voskQueue.clear()
+        if (isVosk) {
+            val res = r?.finalResult ?: "{}"
+            r?.close()
+            return JSONObject(res).optString("text", "").trim()
+        }
+        r?.close()   // cloud/file mode: the Vosk recognizer was only a live preview — discard it
         return when (cfg.sttMode) {
-            Config.SttMode.VOSK -> {
-                val res = recognizer?.finalResult ?: "{}"
-                recognizer?.close(); voskModel?.close(); recognizer = null; voskModel = null
-                JSONObject(res).optString("text", "").trim()
-            }
             Config.SttMode.GATEWAY -> {
                 val base = cfg.sttBaseUrl.ifBlank { cfg.baseUrl }
                 val tok = cfg.sttToken.ifBlank { cfg.token }
@@ -103,12 +157,15 @@ class SttEngine(private val ctx: Context, private val cfg: Config) {
             }
             Config.SttMode.OPENAI_WHISPER -> whisper("https://api.openai.com/v1/audio/transcriptions", "Bearer ${cfg.openaiKey}")
             Config.SttMode.VENICE -> whisper("https://api.venice.ai/api/v1/audio/transcriptions", "Bearer ${cfg.veniceKey}", cfg.veniceSttModel)
+            Config.SttMode.VOSK -> ""             // handled above (returns before this when)
             Config.SttMode.SPEECH_RECOGNIZER -> ""  // handled by SpeechRecognizerStt, not this path
         }
     }
 
     private fun whisper(url: String, auth: String, model: String = "whisper-1"): String {
-        val wav = pcmToWav(pcm.toByteArray(), SAMPLE_RATE)
+        val bytes = pcm.toByteArray()
+        android.util.Log.i("ClawPTT", "STT captured ${bytes.size} bytes (~${bytes.size / 2 * 1000L / SAMPLE_RATE}ms) → $url")
+        val wav = pcmToWav(bytes, SAMPLE_RATE)
         val body = MultipartBody.Builder().setType(MultipartBody.FORM)
             .addFormDataPart("model", model)
             .addFormDataPart("file", "audio.wav", wav.toRequestBody("audio/wav".toMediaType()))

@@ -51,6 +51,7 @@ class GatewayClient(private val cfg: Config) {
             .addHeader("Authorization", "Bearer ${cfg.token}")
             .addHeader("Content-Type", "application/json")
             .addHeader("Accept", "text/event-stream")
+            .addHeader("x-openclaw-message-channel", CHANNEL)   // label the session as ClawPTT, not the default "openai"
             .post(body.toString().toRequestBody("application/json".toMediaType()))
         if (cfg.underlyingModel.isNotBlank()) builder.addHeader("x-openclaw-model", cfg.underlyingModel)
 
@@ -131,6 +132,7 @@ class GatewayClient(private val cfg: Config) {
     }
 
     companion object {
+        private const val CHANNEL = "clawptt"       // x-openclaw-message-channel: session ingress label
         private const val QUIET_MS = 2000L          // silence after a full sentence = reply done
         private const val IDLE_HARD_CAP_MS = 7000L  // backstop when the reply lacks terminal punctuation
         private val TERMINALS = charArrayOf('.', '!', '?', '…', '"', '”', ')', ']', '’')
@@ -152,6 +154,7 @@ class GatewayClient(private val cfg: Config) {
             .url("${cfg.baseUrl}/v1/chat/completions")
             .addHeader("Authorization", "Bearer ${cfg.token}")
             .addHeader("Content-Type", "application/json")
+            .addHeader("x-openclaw-message-channel", CHANNEL)   // label the session as ClawPTT, not the default "openai"
             .post(body.toString().toRequestBody("application/json".toMediaType()))
         if (cfg.underlyingModel.isNotBlank()) builder.addHeader("x-openclaw-model", cfg.underlyingModel)
         val req = builder.build()

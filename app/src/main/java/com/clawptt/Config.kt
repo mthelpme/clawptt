@@ -128,6 +128,13 @@ class Config(context: Context) {
         get() = prefs.getBoolean("bufferOnCellular", true)
         set(v) = prefs.edit().putBoolean("bufferOnCellular", v).apply()
 
+    // Live on-device (Vosk) preview of the transcript while holding, shown alongside a cloud/file
+    // Whisper engine (which can't stream). Needs the Vosk model. The real transcript still comes
+    // from the chosen engine on release; Vosk is only for the live words.
+    var livePreview: Boolean
+        get() = prefs.getBoolean("livePreview", true)
+        set(v) = prefs.edit().putBoolean("livePreview", v).apply()
+
     // Chat page text-size multiplier (1.0 = default). Applied to message bubbles.
     var chatTextScale: Float
         get() = prefs.getFloat("chatTextScale", 1.0f)

@@ -61,6 +61,7 @@ class ConversationActivity : AppCompatActivity() {
     private var turnActive = false
     private var userBubbleAdded = false              // this turn's question bubble is in place
     private var pendingCard: LinearLayout? = null    // assistant bubble being built this turn
+    private var seededCount = 0                       // #messages last rendered, to detect background turns
     private var pendingText: TextView? = null        // its answer TextView (null while "thinking")
     private val thinkingAnims = ArrayList<ValueAnimator>()
     private var hintView: View? = null               // the empty-state hint, removed on first turn
@@ -215,7 +216,9 @@ class ConversationActivity : AppCompatActivity() {
     // ---- seeding from the persisted thread ----
     private fun seed() {
         list.removeAllViews()
-        for (m in Conversation.all(this, cfg.sessionKey)) {
+        val msgs = Conversation.all(this, cfg.sessionKey)
+        seededCount = msgs.size
+        for (m in msgs) {
             if (m.role == Conversation.ASSISTANT) {
                 val card = newAssistantCard()
                 card.addView(answerText(m.text))
@@ -546,6 +549,9 @@ class ConversationActivity : AppCompatActivity() {
         else @Suppress("UnspecifiedRegisterReceiverFlag") registerReceiver(receiver, f)
         send(PttService.ACTION_ATTACH)   // suppress the pop-up panel while this page is up
         updateMuteIcon()                 // reflect the setting if it changed elsewhere
+        // Catch up on any turns that completed while this page was backgrounded (done via the panel) —
+        // those miss the live THINKING broadcast, so re-seed from the store when the thread has grown.
+        if (!turnActive && Conversation.all(this, cfg.sessionKey).size != seededCount) seed()
     }
 
     override fun onPause() {

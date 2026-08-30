@@ -2,6 +2,7 @@ package com.clawptt
 
 import android.Manifest
 import android.content.Intent
+import android.speech.RecognitionService
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Typeface
@@ -145,6 +146,8 @@ class MainActivity : AppCompatActivity() {
             0.8f, 1.8f, 0.1f, cfg.chatTextScale, { "${Math.round(it * 100)}%" }) { cfg.chatTextScale = it })
 
         sectionHeader("Behavior")
+        content.addView(toggleRow("Live transcript preview", "Show words as you speak (on-device Vosk) while a cloud Whisper engine does the accurate final. Needs the Vosk model.", cfg.livePreview) { cfg.livePreview = it })
+        content.addView(gap(10))
         content.addView(toggleRow("Show over lock screen", "Panel wakes the display", cfg.showOverLock) { cfg.showOverLock = it })
         content.addView(gap(10))
         content.addView(toggleRow("Speak replies aloud", "Off shows text only", cfg.speakAloud) { cfg.speakAloud = it })
@@ -225,7 +228,7 @@ class MainActivity : AppCompatActivity() {
                 val installed = isWhisperImeInstalled()
                 content.addView(fieldCard(accent, statusRow(if (installed) "whisperIME installed" else "Not installed",
                     if (installed) "Ready" else "Missing", installed) {
-                    if (!installed) openMarket("com.woheller69.whisper")
+                    if (!installed) openMarket("org.woheller69.whisper")
                 }))
             }
             Config.SttMode.VOSK -> { groupHeader("Vosk · setup", accent); content.addView(voskCard(accent)) }
@@ -590,8 +593,11 @@ class MainActivity : AppCompatActivity() {
             startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
     }
 
-    private fun isWhisperImeInstalled() =
-        runCatching { packageManager.getPackageInfo("com.woheller69.whisper", 0); true }.getOrDefault(false)
+    /** Any installed on-device Whisper RecognitionService (matches what SpeechRecognizerStt binds to). */
+    private fun isWhisperImeInstalled() = runCatching {
+        packageManager.queryIntentServices(Intent(RecognitionService.SERVICE_INTERFACE), 0)
+            .any { it.serviceInfo.packageName.contains("whisper", true) }
+    }.getOrDefault(false)
 
     private fun openMarket(pkg: String) = runCatching {
         startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=$pkg")))

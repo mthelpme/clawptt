@@ -47,6 +47,7 @@ class PttActivity : Activity() {
     private lateinit var statusLabel: TextView
     private lateinit var statusTimer: TextView
     private lateinit var cancelBtn: View        // circular X, top-right on the Thinking screen
+    private lateinit var chatBtn: View          // circular chat bubble next to it (hand off to chat page)
     private lateinit var center: FrameLayout
     private lateinit var actions: LinearLayout
     private lateinit var mascot: ImageView
@@ -125,6 +126,11 @@ class PttActivity : Activity() {
             typeface = Typeface.MONOSPACE; setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.5f + bump)
             setTextColor(C(R.color.oc_sage_dim)); gravity = Gravity.END; visibility = View.GONE
         }
+        chatBtn = circleIconBtn(R.drawable.ic_chat, C(R.color.oc_accent_light)) {
+            startActivity(Intent(this, ConversationActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))   // continue in the chat page (its own task)
+            finish()
+        }.apply { visibility = View.GONE }
         cancelBtn = circleIconBtn(R.drawable.ic_close, C(R.color.oc_text_secondary)) {
             send(PttService.ACTION_CANCEL); finish()
         }.apply { visibility = View.GONE }
@@ -133,7 +139,8 @@ class PttActivity : Activity() {
             addView(statusDot, LinearLayout.LayoutParams(dp(9f), dp(9f)).apply { rightMargin = dp(9f) })
             addView(statusLabel)
             addView(statusTimer, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-            addView(cancelBtn, LinearLayout.LayoutParams(dp(32f), dp(32f)).apply { leftMargin = dp(10f) })
+            addView(chatBtn, LinearLayout.LayoutParams(dp(32f), dp(32f)).apply { leftMargin = dp(10f) })
+            addView(cancelBtn, LinearLayout.LayoutParams(dp(32f), dp(32f)).apply { leftMargin = dp(8f) })
         }
         center = FrameLayout(this).apply { clipChildren = false }
         actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER }
@@ -171,7 +178,7 @@ class PttActivity : Activity() {
 
     private fun render(phase: String, status: String, body: String, recap: String) {
         stopBreathe(); ui.removeCallbacks(timerTick); ui.removeCallbacks(thinkTick)
-        statusTimer.visibility = View.GONE; cancelBtn.visibility = View.GONE
+        statusTimer.visibility = View.GONE; cancelBtn.visibility = View.GONE; chatBtn.visibility = View.GONE
         center.removeAllViews(); actions.removeAllViews(); detach(mascot); detach(glow)
         if (phase != "SPEAKING" && phase != "READ") volSlider.visibility = View.GONE   // only on the answer screen
         when (phase) {
@@ -213,9 +220,10 @@ class PttActivity : Activity() {
         }
         center.addView(block, centerParams())
         startBreathe(2400)
-        actions.addView(btn("Cancel", C(R.color.oc_sage_dark), C(R.color.oc_sage_pale)) { send(PttService.ACTION_CANCEL); finish() }, half())
-        actions.addView(gap())
-        actions.addView(btn("Send", C(R.color.oc_sage_light), C(R.color.oc_on_sage)) { send(PttService.ACTION_PTT_UP) }, half())
+        // Release the side key to send — so no Send button. Just a centered circular X to cancel.
+        actions.addView(circleIconBtn(R.drawable.ic_close, C(R.color.oc_sage_pale), 22f) {
+            send(PttService.ACTION_CANCEL); finish()
+        }, LinearLayout.LayoutParams(dp(54f), dp(54f)))
     }
 
     private fun renderThinking(transcript: String) {
@@ -223,7 +231,7 @@ class PttActivity : Activity() {
         setStatus(C(R.color.oc_accent_light), "thinking", C(R.color.oc_text_secondary))
         // Elapsed counter + a cancel X, aligned together in the top-right of the status row.
         statusTimer.setTextColor(C(R.color.oc_accent_light)); statusTimer.visibility = View.VISIBLE
-        cancelBtn.visibility = View.VISIBLE; ui.post(thinkTick)
+        cancelBtn.visibility = View.VISIBLE; chatBtn.visibility = View.VISIBLE; ui.post(thinkTick)
         // Mirror the listening screen: full-brightness mascot + breathing glow. Only the modal
         // differs (dots instead of the waveform). The whole area below is given to the inquiry.
         val block = orbBlock(146, 178, glowCol(R.color.oc_accent, 0.30f), 1f, 1f)
@@ -262,7 +270,9 @@ class PttActivity : Activity() {
         header.addView(iconBtn(R.drawable.ic_volume, C(R.color.oc_accent_light)) { toggleVol() },
             LinearLayout.LayoutParams(dp(44f), dp(36f)).apply { rightMargin = dp(8f) })
         header.addView(iconBtn(R.drawable.ic_chat, C(R.color.oc_accent_light)) {
-            startActivity(Intent(this, ConversationActivity::class.java)); finish()
+            startActivity(Intent(this, ConversationActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            finish()
         }, LinearLayout.LayoutParams(dp(44f), dp(36f)))
         doc.addView(header)
 
@@ -399,9 +409,9 @@ class PttActivity : Activity() {
         isClickable = true; setOnClickListener { onClick() }
     }
 
-    private fun circleIconBtn(res: Int, tint: Int, onClick: () -> Unit) = FrameLayout(this).apply {
+    private fun circleIconBtn(res: Int, tint: Int, iconDp: Float = 17f, onClick: () -> Unit) = FrameLayout(this).apply {
         background = Ui.pillStroke(this@PttActivity, C(R.color.oc_stroke))   // square + full radius = circle
-        addView(iconView(res, tint), FrameLayout.LayoutParams(dp(17f), dp(17f), Gravity.CENTER))
+        addView(iconView(res, tint), FrameLayout.LayoutParams(dp(iconDp), dp(iconDp), Gravity.CENTER))
         isClickable = true; setOnClickListener { onClick() }
     }
 
