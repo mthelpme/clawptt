@@ -48,9 +48,14 @@ class PttService : Service() {
         // Tap-vs-hold cutoff. Must sit ABOVE a natural single click: measured triple-clicks show
         // individual presses of ~280-500ms, so 250ms was misreading a slow click as a hold and
         // committing a talk-turn mid-triple-click (the "reverts to old behavior" bug). A real
-        // hold-to-talk lasts well over a second, so 600ms cleanly separates the two.
-        private const val HOLD_THRESHOLD_MS = 600L
+        // hold-to-talk lasts well over a second, so 1000ms cleanly separates the two and keeps a
+        // firm press from triggering accidentally.
+        private const val HOLD_THRESHOLD_MS = 1000L
         private const val LISTEN_UI_DELAY_MS = 150L   // show the listening screen this fast for a hold (feels instant)
+        // Delay before the mic is pre-warmed on a press. A quick tap or tap-to-wake released under this
+        // never opens the mic (no recording-indicator flash); a real hold still warms up ~350ms before
+        // the hold registers at HOLD_THRESHOLD_MS, so the first word still isn't clipped.
+        private const val MIC_OPEN_DELAY_MS = 250L
         private const val MULTI_CLICK_WINDOW_MS = 450L // max gap between quick taps in a multi-click gesture
         private const val READ_TIMEOUT_MS = 30000L    // how long the reply stays up to read
     }
@@ -78,7 +83,9 @@ class PttService : Service() {
         cfg.ttsMode == Config.TtsMode.ELEVENLABS || cfg.ttsMode == Config.TtsMode.VENICE
     private var clickCount = 0                       // quick taps accumulating toward a multi-click gesture
     @Volatile private var listeningShown = false    // optimistic listening screen up (revert if it's only a tap)
+    @Volatile private var micOpened = false         // mic actually pre-warmed for this press (see MIC_OPEN_DELAY_MS)
     private var snapPhase = ""; private var snapBody = ""; private var snapRecap = ""   // UI to restore on a tap
+    private val micOpenRunnable = Runnable { openMic() }
     private val showListeningRunnable = Runnable { showListening() }
     private val startTurnRunnable = Runnable { startTurn() }
     private val clickResolveRunnable = Runnable { resolveClicks() }
@@ -176,28 +183,43 @@ class PttService : Service() {
     private fun onDown() {
         if (state == State.SPEAKING) { onMute(); return }   // stop speech but keep the text up
         if (state != State.IDLE || armed) return
-        armed = true; listeningShown = false
+        armed = true; listeningShown = false; micOpened = false
         snapPhase = lastPhase; snapBody = lastBody; snapRecap = lastTranscript   // to restore if it's only a tap
-        // Open the mic OFF the main thread. AudioRecord open on this device's VOICE_RECOGNITION source
-        // takes ~300-400ms; doing it on the main thread stalls our accessibility key-event verdicts, so a
-        // rapid multi-click's later presses time out and leak to the launcher (Android fallback-key →
-        // it "selects" and launches the highlighted app). The worker is single-threaded, so this start
-        // stays ordered ahead of the matching cancel / stopAndTranscribe. Capture still begins the moment
-        // startRecording() runs, so the first word isn't clipped.
+        // Pre-warm the mic AFTER a short delay, not on the raw press: a quick tap or a tap-to-wake
+        // (released under MIC_OPEN_DELAY_MS) never opens the mic, so it doesn't flash the recording
+        // indicator. A genuine hold still opens it well before the hold registers — see [openMic].
+        main.postDelayed(micOpenRunnable, MIC_OPEN_DELAY_MS)
+        main.postDelayed(showListeningRunnable, LISTEN_UI_DELAY_MS)   // show listening fast for a hold…
+        main.postDelayed(startTurnRunnable, HOLD_THRESHOLD_MS)        // …but keep the tap/multi-click decision here
+    }
+
+    /**
+     * Open the mic (pre-warm capture). Scheduled MIC_OPEN_DELAY_MS after a press so quick taps skip it;
+     * also called from [startTurn] as a fallback if the hold arrives before the delay elapsed.
+     *
+     * Opened OFF the main thread. AudioRecord open on this device's VOICE_RECOGNITION source takes
+     * ~300-400ms; doing it on the main thread stalls our accessibility key-event verdicts, so a rapid
+     * multi-click's later presses time out and leak to the launcher (Android fallback-key → it
+     * "selects" and launches the highlighted app). The worker is single-threaded, so this start stays
+     * ordered ahead of the matching cancel / stopAndTranscribe. Capture begins the moment
+     * startRecording() runs, and the pre-warm finishes before the hold registers, so no clipped word.
+     */
+    private fun openMic() {
+        if (micOpened) return
         if (usingRecognizer) {
             // SpeechRecognizer must be driven from the main thread — it's lighter than AudioRecord anyway.
             try { srStt.start() } catch (e: Exception) { onMicStartFailed(e); return }
         } else {
             worker.execute { runCatching { stt.start() }.onFailure { e -> main.post { onMicStartFailed(e) } } }
         }
-        main.postDelayed(showListeningRunnable, LISTEN_UI_DELAY_MS)   // show listening fast for a hold…
-        main.postDelayed(startTurnRunnable, HOLD_THRESHOLD_MS)        // …but keep the tap/multi-click decision here
+        micOpened = true
     }
 
     /** Mic failed to open (permissions, model missing, device busy). Undo the armed press cleanly. */
     private fun onMicStartFailed(e: Throwable) {
         if (!armed && state != State.LISTENING) return
-        armed = false
+        armed = false; micOpened = false
+        main.removeCallbacks(micOpenRunnable)
         main.removeCallbacks(showListeningRunnable); main.removeCallbacks(startTurnRunnable)
         if (listeningShown) restorePriorUi()
         flash("⚠️  ${e.message}")
@@ -231,13 +253,15 @@ class PttService : Service() {
     /** Fires only if still held past the threshold (a real hold, not a tap). Capture began in onDown. */
     private fun startTurn() {
         armed = false
+        main.removeCallbacks(micOpenRunnable)
         main.removeCallbacks(showListeningRunnable)
         clickCount = 0; main.removeCallbacks(clickResolveRunnable)   // a hold cancels any pending multi-click
         if (!cfg.isConfigured) {
-            cancelMic()   // discard the early capture
+            if (micOpened) { cancelMic(); micOpened = false }   // discard any early capture
             if (listeningShown) restorePriorUi()
             flash("⚠️  Set gateway URL + token in ClawPTT"); return
         }
+        openMic()   // fallback: if the hold beat MIC_OPEN_DELAY_MS the mic isn't open yet — open it now
         turnId++                          // begin a new turn; orphans any prior in-flight worker
         main.removeCallbacks(dismissRunnable)
         // The listening screen is usually already up (shown at LISTEN_UI_DELAY_MS); show it now if not.
@@ -250,8 +274,9 @@ class PttService : Service() {
             // Released before the hold threshold → a quick tap. Cancel the pending mic-open + listening UI,
             // discard the capture, and count the tap toward a multi-click gesture (2 = vision, 3 = lock).
             armed = false
+            main.removeCallbacks(micOpenRunnable)
             main.removeCallbacks(showListeningRunnable); main.removeCallbacks(startTurnRunnable)
-            cancelMic()
+            if (micOpened) { cancelMic(); micOpened = false }   // only if the delayed pre-warm already opened it
             if (listeningShown) restorePriorUi()   // undo the optimistic listening screen (medium tap)
             clickCount++
             main.removeCallbacks(clickResolveRunnable)
@@ -417,7 +442,11 @@ class PttService : Service() {
     }
 
     private fun onCancel() {
-        if (armed) { armed = false; main.removeCallbacks(startTurnRunnable) }
+        if (armed) {
+            armed = false
+            main.removeCallbacks(micOpenRunnable); main.removeCallbacks(showListeningRunnable); main.removeCallbacks(startTurnRunnable)
+            if (micOpened) { cancelMic(); micOpened = false }   // pre-hold cancel: drop any early pre-warm
+        }
         turnId++                        // orphan the in-flight turn: late transcript/stream is discarded
         when (state) {
             // LISTENING: safe to hard-stop capture. THINKING: don't touch file-STT mid-transcribe
