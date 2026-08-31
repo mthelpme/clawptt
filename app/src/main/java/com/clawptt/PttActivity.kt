@@ -58,6 +58,7 @@ class PttActivity : Activity() {
     private fun dp(v: Float) = Ui.dp(this, v)
     private fun dpf(v: Float) = Ui.dpf(this, v)
     private val bump = 2f   // global type size bump (sp)
+    private val cfg by lazy { Config(this) }
 
     private lateinit var root: LinearLayout
     private lateinit var statusRow: LinearLayout
@@ -246,6 +247,7 @@ class PttActivity : Activity() {
         block.addView(spacer(20)); block.addView(display("Hold to talk", C(R.color.oc_accent_pale), 20f))
         block.addView(spacer(10))
         block.addView(bodyText("Press and hold the side key, then speak", C(R.color.oc_text_tertiary), 10.5f, 300, 3))
+        visionChip()?.let { block.addView(spacer(16)); block.addView(it) }   // active photo → shown; ✕ clears
         center.addView(block, centerParams())
         startBreathe(2600)
         actions.addView(pill("PTT · side key", C(R.color.oc_text_secondary), C(R.color.oc_stroke)) {}, wrapCenter())
@@ -261,6 +263,7 @@ class PttActivity : Activity() {
             block.addView(spacer(12))
             block.addView(bodyText(partial, C(R.color.oc_transcript), 12f, 340, 2))
         }
+        visionChip()?.let { block.addView(spacer(14)); block.addView(it) }   // photo in context (voice follow-up); ✕ clears
         center.addView(block, centerParams())
         startBreathe(2400)
         // Release the side key to send — so no Send button. Just a centered circular X to cancel.
@@ -288,6 +291,7 @@ class PttActivity : Activity() {
             // Bright, larger, room for the full inquiry (no 2-line truncation).
             block.addView(bodyText(transcript.trim('“', '”', '"'), C(R.color.oc_transcript), 13f, 9999, 12))
         }
+        visionChip()?.let { block.addView(spacer(14)); block.addView(it) }   // photo in context; ✕ clears
         center.addView(block, centerParams())
         startBreathe(2400)
     }
@@ -318,6 +322,7 @@ class PttActivity : Activity() {
             finish()
         }, LinearLayout.LayoutParams(dp(44f), dp(36f)))
         doc.addView(header)
+        visionChip()?.let { doc.addView(spacer(8)); doc.addView(it) }   // active photo → shown; ✕ clears
 
         if (recap.isNotBlank()) {
             doc.addView(spacer(10))
@@ -369,6 +374,37 @@ class PttActivity : Activity() {
         center.addView(block, centerParams())
         actions.addView(btn("Close", 0, C(R.color.oc_text_secondary), C(R.color.oc_stroke)) { send(PttService.ACTION_DISMISS); finish() }, full())
     }
+
+    /** A compact "photo in context" chip (active vision photo re-attached to follow-ups); null if none. */
+    private fun visionChip(): View? {
+        val path = runCatching { cfg.activeImage(cfg.sessionKey)?.takeIf { java.io.File(it).exists() } }.getOrNull() ?: return null
+        lateinit var chip: LinearLayout
+        val thumb = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            setImageBitmap(decodeThumb(path, 160)); setOnClickListener { Dialogs.image(this@PttActivity, path) }
+        }
+        chip = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            background = Ui.card(this@PttActivity, C(R.color.oc_surface), 12f)
+            setPadding(dp(6f), dp(4f), dp(6f), dp(4f))
+            addView(thumb, LinearLayout.LayoutParams(dp(26f), dp(26f)).apply { rightMargin = dp(8f) })
+            addView(TextView(this@PttActivity).apply {
+                text = "photo in context"; typeface = Ui.figtree(this@PttActivity)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f + bump); setTextColor(C(R.color.oc_text_secondary))
+            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(circleIconBtn(R.drawable.ic_close, C(R.color.oc_text_tertiary), 13f) {
+                cfg.setActiveImage(cfg.sessionKey, null); chip.visibility = View.GONE
+            }, LinearLayout.LayoutParams(dp(30f), dp(30f)))
+        }
+        return chip
+    }
+
+    private fun decodeThumb(path: String, maxDim: Int) = runCatching {
+        val b = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeFile(path, b)
+        var s = 1; while (maxOf(b.outWidth, b.outHeight) / s > maxDim) s *= 2
+        android.graphics.BitmapFactory.decodeFile(path, android.graphics.BitmapFactory.Options().apply { inSampleSize = s })
+    }.getOrNull()
 
     // ---------- vision (camera preview + still capture) ----------
     private fun renderVision(partial: String) {

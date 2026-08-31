@@ -54,6 +54,8 @@ class ConversationActivity : AppCompatActivity() {
     private lateinit var muteIcon: ImageView
     private lateinit var audio: AudioManager
     private lateinit var volSlider: SeekBar
+    private var imageChip: LinearLayout? = null       // "Photo in context" chip (vision follow-ups)
+    private var imageChipThumb: ImageView? = null
     private var currentPhase = ""
 
     private val bubbleMaxWidth by lazy { (resources.displayMetrics.widthPixels * 0.80f).toInt() }
@@ -172,6 +174,30 @@ class ConversationActivity : AppCompatActivity() {
         }
         root.addView(statusRow)
 
+        // ---- "photo in context" chip: the active vision photo re-attached to follow-ups (✕ clears it) ----
+        val chipThumb = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP }
+        imageChipThumb = chipThumb
+        imageChip = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; visibility = View.GONE
+            background = Ui.card(this@ConversationActivity, C(R.color.oc_surface), 14f)
+            setPadding(dp(8f), dp(6f), dp(8f), dp(6f))
+            addView(chipThumb, LinearLayout.LayoutParams(dp(30f), dp(30f)).apply { rightMargin = dp(10f) }
+                .also { chipThumb.setOnClickListener { cfg.activeImage(cfg.sessionKey)?.let { p -> Dialogs.image(this@ConversationActivity, p) } } })
+            addView(TextView(this@ConversationActivity).apply {
+                text = "Photo in context"; typeface = Ui.figtree(this@ConversationActivity)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f); setTextColor(C(R.color.oc_text_secondary))
+            }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(FrameLayout(this@ConversationActivity).apply {
+                addView(ImageView(this@ConversationActivity).apply {
+                    setImageResource(R.drawable.ic_close); setColorFilter(C(R.color.oc_text_tertiary))
+                }, FrameLayout.LayoutParams(dp(15f), dp(15f), Gravity.CENTER))
+                isClickable = true; setOnClickListener { clearActiveImage() }
+            }, LinearLayout.LayoutParams(dp(34f), dp(34f)))
+        }
+        root.addView(imageChip, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+            gravity = Gravity.START; leftMargin = dp(14f); rightMargin = dp(14f); bottomMargin = dp(4f)
+        })
+
         // ---- bottom input bar: mute toggle · text field · send ----
         muteIcon = ImageView(this)
         val muteBtn = FrameLayout(this).apply {
@@ -244,6 +270,7 @@ class ConversationActivity : AppCompatActivity() {
             list.addView(hintView)
         }
         scrollToBottom()
+        refreshImageChip()   // reflect the (new/switched) conversation's active photo
     }
 
     // ---- broadcast state machine ----
@@ -344,6 +371,7 @@ class ConversationActivity : AppCompatActivity() {
     private fun finishTurn() {
         cancelThinking()
         turnActive = false; pendingCard = null; pendingText = null
+        refreshImageChip()   // a foreground vision turn just set the active photo
     }
 
     private fun removePending() {
@@ -402,6 +430,22 @@ class ConversationActivity : AppCompatActivity() {
             maxWidth = bubbleMaxWidth; maxHeight = dp(300f)
             setOnClickListener { Dialogs.image(this@ConversationActivity, path) }
         }
+    }
+
+    /** Show/hide the "photo in context" chip for the current conversation's active vision photo. */
+    private fun refreshImageChip() {
+        val chip = imageChip ?: return
+        val path = cfg.activeImage(cfg.sessionKey)?.takeIf { java.io.File(it).exists() }
+        if (path == null) { chip.visibility = View.GONE; return }
+        imageChipThumb?.setImageBitmap(decodeDownscaled(path, 256))
+        chip.visibility = View.VISIBLE
+    }
+
+    /** Drop the active photo so follow-ups stop carrying it (without starting a new chat). */
+    private fun clearActiveImage() {
+        cfg.setActiveImage(cfg.sessionKey, null)
+        refreshImageChip()
+        Toast.makeText(this, "Photo cleared from context", Toast.LENGTH_SHORT).show()
     }
 
     /** Decode a bitmap downscaled to ~maxDim to keep chat memory bounded. */
@@ -608,6 +652,7 @@ class ConversationActivity : AppCompatActivity() {
         // Catch up on any turns that completed while this page was backgrounded (done via the panel) —
         // those miss the live THINKING broadcast, so re-seed from the store when the thread has grown.
         if (!turnActive && Conversation.all(this, cfg.sessionKey).size != seededCount) seed()
+        refreshImageChip()   // a vision turn (via the panel) may have set/updated the active photo
     }
 
     override fun onPause() {

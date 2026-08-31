@@ -83,6 +83,8 @@ class PttService : Service() {
     @Volatile private var visionTurn = false        // this turn also snaps a photo (tap-then-hold gesture)
     @Volatile private var visionImagePath: String? = null   // captured photo path, set by the panel on release
     @Volatile private var visionLatch: java.util.concurrent.CountDownLatch? = null   // release worker waits on the photo
+    // The conversation's "active" photo (re-attached to follow-ups so the model keeps seeing it) lives in
+    // Config keyed by session — see cfg.activeImage/setActiveImage — so the chat page + panel chips share it.
     private var snapPhase = ""; private var snapBody = ""; private var snapRecap = ""   // UI to restore on a tap
     private val startTurnRunnable = Runnable { startTurn() }
     private val clickResolveRunnable = Runnable { resolveClicks() }
@@ -130,7 +132,7 @@ class PttService : Service() {
             ACTION_DISMISS -> done()
             ACTION_ATTACH -> { attached = true; replayState() }
             ACTION_DETACH -> attached = false
-            ACTION_RESET -> turnsThisSession = 0
+            ACTION_RESET -> turnsThisSession = 0   // a new chat mints a new session key, which has no active image
             ACTION_SEND_TEXT -> onTextMessage(intent.getStringExtra("text"))
             ACTION_VISION_IMAGE -> onVisionImage(intent.getStringExtra("path"), intent.getIntExtra("turn", -1))
             ACTION_VISION_NO_CAMERA -> onVisionNoCamera()
@@ -349,12 +351,15 @@ class PttService : Service() {
         worker.execute {
             try {
                 if (gen != turnId) return@execute             // canceled before the request started
-                // Vision: wait briefly for the captured photo, then encode it for the multimodal request.
-                val imgPath = if (vision) awaitVisionImagePath() else null
-                val imgB64 = imgPath?.let {
+                // Vision: wait for the freshly captured photo (shown in the bubble, sent this turn).
+                val newImgPath = if (vision) awaitVisionImagePath() else null
+                if (vision && newImgPath != null) cfg.setActiveImage(cfg.sessionKey, newImgPath)   // becomes the active photo
+                // Follow-up turns re-attach the conversation's active photo so the model can still see it.
+                val sendImgPath = newImgPath ?: cfg.activeImage(cfg.sessionKey)?.takeIf { java.io.File(it).exists() }
+                val imgB64 = sendImgPath?.let {
                     runCatching { android.util.Base64.encodeToString(java.io.File(it).readBytes(), android.util.Base64.NO_WRAP) }.getOrNull()
                 }
-                if (vision) main.post { if (gen == turnId) ui(State.THINKING, "THINKING", "⏳  Thinking…", "“$t”", userImg = imgPath) }
+                if (vision) main.post { if (gen == turnId) ui(State.THINKING, "THINKING", "⏳  Thinking…", "“$t”", userImg = newImgPath) }
                 val sb = StringBuilder()
                 val sentenceBuf = StringBuilder()
                 val chunkTts = cfg.speakAloud && cfg.ttsMode == Config.TtsMode.SYSTEM && tts.isReady()
@@ -384,7 +389,7 @@ class PttService : Service() {
                 val fullClean = stripMarkdown(full)
                 lastReply = fullClean
                 History.add(this, t, fullClean)
-                Conversation.add(this, cfg.sessionKey, Conversation.USER, t, image = imgPath)
+                Conversation.add(this, cfg.sessionKey, Conversation.USER, t, image = newImgPath)
                 Conversation.add(this, cfg.sessionKey, Conversation.ASSISTANT, fullClean)
                 // Async: if you fired this and walked away (chat page not open), ping you with the result.
                 if (cfg.notifyReplies && !attached) main.post { notifyReply(t, fullClean) }

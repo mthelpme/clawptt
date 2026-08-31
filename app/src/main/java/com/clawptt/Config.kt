@@ -204,6 +204,15 @@ class Config(context: Context) {
         prefs.edit().putString("sessionKey", "rabbit-r1:${java.util.UUID.randomUUID()}").apply()
     }
 
+    /**
+     * The conversation's "active" vision photo (a local file path), keyed per session. It's re-attached
+     * to follow-up turns so the model can keep seeing it; a new photo replaces it, and it's cleared via
+     * the "photo in context" chip or by starting a fresh thread (a new key simply has none).
+     */
+    fun activeImage(key: String): String? = prefs.getString("activeImg_$key", null)?.ifBlank { null }
+    fun setActiveImage(key: String, path: String?) =
+        prefs.edit().apply { if (path.isNullOrBlank()) remove("activeImg_$key") else putString("activeImg_$key", path) }.apply()
+
     companion object {
         /** Default system prompt — tuned for OpenClaw on the Rabbit R1: tiny screen, push-to-talk in,
          *  text-to-speech out, so replies must be short and speakable. Editable in Settings. */
