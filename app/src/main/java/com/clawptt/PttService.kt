@@ -41,21 +41,17 @@ class PttService : Service() {
         const val ACTION_DETACH = "com.clawptt.DETACH"
         const val ACTION_RESET = "com.clawptt.RESET"     // New chat: next hold is a fresh one-off panel
         const val ACTION_SEND_TEXT = "com.clawptt.SEND_TEXT"  // typed message from the chat page
+        const val ACTION_VISION_IMAGE = "com.clawptt.VISION_IMAGE"       // panel → service: captured photo path
+        const val ACTION_VISION_NO_CAMERA = "com.clawptt.VISION_NO_CAMERA" // panel → service: camera unavailable
         private const val CHANNEL = "clawptt"
         private const val CHANNEL_REPLY = "clawptt_replies"
         private const val NOTIF_ID = 42
         private const val NOTIF_REPLY_ID = 43
         // Tap-vs-hold cutoff. Must sit ABOVE a natural single click: measured triple-clicks show
-        // individual presses of ~280-500ms, so 250ms was misreading a slow click as a hold and
-        // committing a talk-turn mid-triple-click (the "reverts to old behavior" bug). A real
-        // hold-to-talk lasts well over a second, so 1000ms cleanly separates the two and keeps a
-        // firm press from triggering accidentally.
-        private const val HOLD_THRESHOLD_MS = 1000L
-        private const val LISTEN_UI_DELAY_MS = 150L   // show the listening screen this fast for a hold (feels instant)
-        // Delay before the mic is pre-warmed on a press. A quick tap or tap-to-wake released under this
-        // never opens the mic (no recording-indicator flash); a real hold still warms up ~350ms before
-        // the hold registers at HOLD_THRESHOLD_MS, so the first word still isn't clipped.
-        private const val MIC_OPEN_DELAY_MS = 250L
+        // individual presses of ~280-500ms. Nothing is shown or recorded before this point — the panel
+        // AND the mic both engage only when the hold commits (see startTurn) — so any sub-cutoff press
+        // pops no panel and flashes no recording indicator. 450ms is a quick, snappy deliberate hold.
+        private const val HOLD_THRESHOLD_MS = 450L
         private const val MULTI_CLICK_WINDOW_MS = 450L // max gap between quick taps in a multi-click gesture
         private const val READ_TIMEOUT_MS = 30000L    // how long the reply stays up to read
     }
@@ -83,10 +79,11 @@ class PttService : Service() {
         cfg.ttsMode == Config.TtsMode.ELEVENLABS || cfg.ttsMode == Config.TtsMode.VENICE
     private var clickCount = 0                       // quick taps accumulating toward a multi-click gesture
     @Volatile private var listeningShown = false    // optimistic listening screen up (revert if it's only a tap)
-    @Volatile private var micOpened = false         // mic actually pre-warmed for this press (see MIC_OPEN_DELAY_MS)
+    @Volatile private var micOpened = false         // mic opened for this turn (at commit, in startTurn)
+    @Volatile private var visionTurn = false        // this turn also snaps a photo (tap-then-hold gesture)
+    @Volatile private var visionImagePath: String? = null   // captured photo path, set by the panel on release
+    @Volatile private var visionLatch: java.util.concurrent.CountDownLatch? = null   // release worker waits on the photo
     private var snapPhase = ""; private var snapBody = ""; private var snapRecap = ""   // UI to restore on a tap
-    private val micOpenRunnable = Runnable { openMic() }
-    private val showListeningRunnable = Runnable { showListening() }
     private val startTurnRunnable = Runnable { startTurn() }
     private val clickResolveRunnable = Runnable { resolveClicks() }
     private val dismissRunnable = Runnable { done() }
@@ -107,7 +104,7 @@ class PttService : Service() {
         cfg = Config(this)
         stt = SttEngine(this, cfg).apply {
             // Live on-device Vosk preview (Vosk mode, or alongside a cloud/file Whisper engine).
-            onPartial = { p -> main.post { if (state == State.LISTENING) ui(State.LISTENING, "LISTENING", "🎙️  Listening…", "“$p”") } }
+            onPartial = { p -> main.post { if (state == State.LISTENING && !visionTurn) ui(State.LISTENING, "LISTENING", "🎙️  Listening…", "“$p”") } }
             if (cfg.livePreview) prewarm()
         }
         gateway = GatewayClient(cfg)
@@ -115,7 +112,7 @@ class PttService : Service() {
         tts.onDone = { main.post { if (state == State.SPEAKING) enterRead() } }
         srStt = SpeechRecognizerStt(this).apply {
             onResult = { t -> main.post { handleTranscript(t, pendingGen) } }
-            onPartial = { p -> main.post { if (state == State.LISTENING) ui(State.LISTENING, "LISTENING", "🎙️  Listening…", "“$p”") } }
+            onPartial = { p -> main.post { if (state == State.LISTENING && !visionTurn) ui(State.LISTENING, "LISTENING", "🎙️  Listening…", "“$p”") } }
             onError = { e -> main.post { flash("⚠️  $e") } }
         }
         createChannel()
@@ -135,6 +132,8 @@ class PttService : Service() {
             ACTION_DETACH -> attached = false
             ACTION_RESET -> turnsThisSession = 0
             ACTION_SEND_TEXT -> onTextMessage(intent.getStringExtra("text"))
+            ACTION_VISION_IMAGE -> onVisionImage(intent.getStringExtra("path"), intent.getIntExtra("turn", -1))
+            ACTION_VISION_NO_CAMERA -> onVisionNoCamera()
             ACTION_STOP -> { done(); stopForeground(STOP_FOREGROUND_REMOVE); stopSelf() }
         }
         return START_STICKY
@@ -160,10 +159,37 @@ class PttService : Service() {
         }
     }
 
-    /** Double-click the side button. Reserved for camera vision mode (wired when that lands). */
+    /** Two quick taps (no hold) — hint the real vision gesture: tap, then press-and-HOLD the 2nd press. */
     private fun onDoubleClick() {
-        android.util.Log.i("ClawPTT", "double-click detected (vision mode not yet implemented)")
-        main.post { Toast.makeText(this, "Vision mode — coming soon", Toast.LENGTH_SHORT).show() }
+        main.post { Toast.makeText(this, "Vision: tap, then hold to snap + ask", Toast.LENGTH_SHORT).show() }
+    }
+
+    /** Panel → service: the captured photo path (guarded to the live turn). Stows the lens, shows Thinking. */
+    private fun onVisionImage(path: String?, turn: Int) {
+        Thread { runCatching { Motor.set(Motor.STOW) } }.start()
+        if (turn != turnId) return               // stale/canceled turn — drop it
+        visionImagePath = path
+        visionLatch?.countDown()
+        // Camera is closed by the panel before it sends us this — safe to transition now.
+        main.post { if (turn == turnId && state == State.LISTENING) ui(State.THINKING, "THINKING", "⏳  Thinking…", "") }
+    }
+
+    /** Panel → service: camera unavailable. Degrade to a voice turn (pre-release) or proceed text-only. */
+    private fun onVisionNoCamera() {
+        if (!visionTurn) return
+        Thread { runCatching { Motor.set(Motor.STOW) } }.start()
+        if (visionLatch != null) {
+            visionImagePath = null; visionLatch?.countDown()   // failed during the release capture → text-only
+        } else {
+            visionTurn = false                                 // failed during the hold → plain voice turn
+            main.post { if (state == State.LISTENING) ui(State.LISTENING, "LISTENING", "🎙️  Listening…", "") }
+        }
+    }
+
+    /** Worker-side: block up to 5s for the captured photo; returns its path (null if none / failed). */
+    private fun awaitVisionImagePath(): String? {
+        runCatching { visionLatch?.await(5, java.util.concurrent.TimeUnit.SECONDS) }
+        return visionImagePath
     }
 
     /** Triple-click the side button → lock the display (via the accessibility service's global action). */
@@ -184,25 +210,27 @@ class PttService : Service() {
         if (state == State.SPEAKING) { onMute(); return }   // stop speech but keep the text up
         if (state != State.IDLE || armed) return
         armed = true; listeningShown = false; micOpened = false
+        // A new press continues any in-progress multi-click, so cancel the pending resolve — otherwise a
+        // prior tap's window would fire mid-press and zero clickCount before startTurn can read it
+        // (this is what makes "tap, then press-and-hold" detectable as a vision gesture).
+        main.removeCallbacks(clickResolveRunnable)
         snapPhase = lastPhase; snapBody = lastBody; snapRecap = lastTranscript   // to restore if it's only a tap
-        // Pre-warm the mic AFTER a short delay, not on the raw press: a quick tap or a tap-to-wake
-        // (released under MIC_OPEN_DELAY_MS) never opens the mic, so it doesn't flash the recording
-        // indicator. A genuine hold still opens it well before the hold registers — see [openMic].
-        main.postDelayed(micOpenRunnable, MIC_OPEN_DELAY_MS)
-        main.postDelayed(showListeningRunnable, LISTEN_UI_DELAY_MS)   // show listening fast for a hold…
-        main.postDelayed(startTurnRunnable, HOLD_THRESHOLD_MS)        // …but keep the tap/multi-click decision here
+        // Nothing engages here — neither the mic nor the panel is touched, so a quick or medium press
+        // pops up nothing and lights no recording indicator. startTurn opens the mic and shows the
+        // panel together, only once the press has lasted HOLD_THRESHOLD_MS (a confirmed hold).
+        main.postDelayed(startTurnRunnable, HOLD_THRESHOLD_MS)
     }
 
     /**
-     * Open the mic (pre-warm capture). Scheduled MIC_OPEN_DELAY_MS after a press so quick taps skip it;
-     * also called from [startTurn] as a fallback if the hold arrives before the delay elapsed.
+     * Open the mic. Called from [startTurn] the moment a hold commits — never before, so quick/medium
+     * presses never open it (no recording-indicator flash on taps or tap-to-wake).
      *
      * Opened OFF the main thread. AudioRecord open on this device's VOICE_RECOGNITION source takes
      * ~300-400ms; doing it on the main thread stalls our accessibility key-event verdicts, so a rapid
      * multi-click's later presses time out and leak to the launcher (Android fallback-key → it
      * "selects" and launches the highlighted app). The worker is single-threaded, so this start stays
-     * ordered ahead of the matching cancel / stopAndTranscribe. Capture begins the moment
-     * startRecording() runs, and the pre-warm finishes before the hold registers, so no clipped word.
+     * ordered ahead of the matching cancel / stopAndTranscribe. It fires as the listening panel appears,
+     * so the user's reaction time before speaking covers the open latency in practice.
      */
     private fun openMic() {
         if (micOpened) return
@@ -219,8 +247,7 @@ class PttService : Service() {
     private fun onMicStartFailed(e: Throwable) {
         if (!armed && state != State.LISTENING) return
         armed = false; micOpened = false
-        main.removeCallbacks(micOpenRunnable)
-        main.removeCallbacks(showListeningRunnable); main.removeCallbacks(startTurnRunnable)
+        main.removeCallbacks(startTurnRunnable)
         if (listeningShown) restorePriorUi()
         flash("⚠️  ${e.message}")
     }
@@ -231,17 +258,7 @@ class PttService : Service() {
         else worker.execute { runCatching { stt.cancel() } }
     }
 
-    /** Optimistically show the listening screen before the hold is confirmed, so a follow-up hold feels instant. */
-    private fun showListening() {
-        // Don't flash the listening screen once we're clearly in a multi-click streak (a prior click is
-        // already counted) — only a genuine first press / hold should surface it.
-        if (!armed || clickCount > 0) return
-        listeningShown = true
-        if (!attached) showPanel()
-        ui(State.LISTENING, "LISTENING", "🎙️  Listening…", "")
-    }
-
-    /** Revert the optimistic listening screen to whatever was showing before the press (it was only a tap). */
+    /** Revert to whatever was showing before the press, if a panel was surfaced (defensive; see [listeningShown]). */
     private fun restorePriorUi() {
         listeningShown = false
         when (snapPhase) {
@@ -250,23 +267,35 @@ class PttService : Service() {
         }
     }
 
-    /** Fires only if still held past the threshold (a real hold, not a tap). Capture began in onDown. */
+    /** Fires only if still held past the threshold (a real hold, not a tap). Opens the mic + panel now. */
     private fun startTurn() {
         armed = false
-        main.removeCallbacks(micOpenRunnable)
-        main.removeCallbacks(showListeningRunnable)
+        // Tap → then this held press = the vision gesture (one prior tap still pending in the window).
+        if (clickCount == 1) { clickCount = 0; main.removeCallbacks(clickResolveRunnable); startVisionTurn(); return }
         clickCount = 0; main.removeCallbacks(clickResolveRunnable)   // a hold cancels any pending multi-click
         if (!cfg.isConfigured) {
-            if (micOpened) { cancelMic(); micOpened = false }   // discard any early capture
-            if (listeningShown) restorePriorUi()
             flash("⚠️  Set gateway URL + token in ClawPTT"); return
         }
-        openMic()   // fallback: if the hold beat MIC_OPEN_DELAY_MS the mic isn't open yet — open it now
+        visionTurn = false; visionImagePath = null
+        openMic()   // hold confirmed → open the mic now (nothing was captured before this point)
         turnId++                          // begin a new turn; orphans any prior in-flight worker
         main.removeCallbacks(dismissRunnable)
-        // The listening screen is usually already up (shown at LISTEN_UI_DELAY_MS); show it now if not.
-        if (!listeningShown) { if (!attached) showPanel(); ui(State.LISTENING, "LISTENING", "🎙️  Listening…", "") }
+        // The hold is confirmed — surface the listening panel now (nothing was shown before this point).
+        if (!attached) showPanel()
+        ui(State.LISTENING, "LISTENING", "🎙️  Listening…", "")
         listeningShown = false
+    }
+
+    /** Vision turn: mic + live camera preview during the hold; release snaps the photo (see [onUp]). */
+    private fun startVisionTurn() {
+        if (!cfg.isConfigured) { flash("⚠️  Set gateway URL + token in ClawPTT"); return }
+        visionTurn = true; visionImagePath = null; visionLatch = null; micOpened = false
+        Thread { runCatching { Motor.set(Motor.REAR) } }.start()   // rotate lens to the scene; settle overlaps the hold
+        openMic()
+        turnId++
+        main.removeCallbacks(dismissRunnable)
+        showPanel("VISION", "👁  Vision…")   // always show the panel so the preview is visible
+        ui(State.LISTENING, "VISION", "👁  Vision…", "")   // state stays LISTENING (release path), phase VISION
     }
 
     private fun onUp() {
@@ -274,10 +303,9 @@ class PttService : Service() {
             // Released before the hold threshold → a quick tap. Cancel the pending mic-open + listening UI,
             // discard the capture, and count the tap toward a multi-click gesture (2 = vision, 3 = lock).
             armed = false
-            main.removeCallbacks(micOpenRunnable)
-            main.removeCallbacks(showListeningRunnable); main.removeCallbacks(startTurnRunnable)
-            if (micOpened) { cancelMic(); micOpened = false }   // only if the delayed pre-warm already opened it
-            if (listeningShown) restorePriorUi()   // undo the optimistic listening screen (medium tap)
+            main.removeCallbacks(startTurnRunnable)
+            if (micOpened) { cancelMic(); micOpened = false }   // only if the pre-warm already opened it
+            if (listeningShown) restorePriorUi()   // (no panel is shown before commit, so normally a no-op)
             clickCount++
             main.removeCallbacks(clickResolveRunnable)
             main.postDelayed(clickResolveRunnable, MULTI_CLICK_WINDOW_MS)
@@ -285,7 +313,15 @@ class PttService : Service() {
         }
         if (state != State.LISTENING) return
         val gen = turnId
-        ui(State.THINKING, "THINKING", "⏳  Thinking…", "")
+        if (visionTurn) {
+            // Snap the still now. Do NOT broadcast THINKING here — render(THINKING) would tear down the
+            // panel's camera before the async capture finishes (the bug). The panel closes its own camera
+            // after the shot and hands the path back via ACTION_VISION_IMAGE, which drives the transition.
+            visionImagePath = null; visionLatch = java.util.concurrent.CountDownLatch(1)
+            sendBroadcast(Intent(ACTION_STATE).setPackage(packageName).putExtra("visionCapture", true).putExtra("turn", gen))
+        } else {
+            ui(State.THINKING, "THINKING", "⏳  Thinking…", "")
+        }
         if (usingRecognizer) {
             pendingGen = gen            // the async onResult will carry this gen into handleTranscript
             srStt.stop()
@@ -308,17 +344,24 @@ class PttService : Service() {
         if (gen != turnId) return                          // turn was canceled during transcription
         if (t.isBlank()) { flash("…didn't catch that"); return }
         lastTranscript = t; streamAccum = ""; cachedAudio = null
-        ui(State.THINKING, "THINKING", "⏳  Thinking…", "“$t”")
+        val vision = visionTurn
+        if (!vision) ui(State.THINKING, "THINKING", "⏳  Thinking…", "“$t”")   // vision: THINKING shown once the photo lands
         worker.execute {
             try {
                 if (gen != turnId) return@execute             // canceled before the request started
+                // Vision: wait briefly for the captured photo, then encode it for the multimodal request.
+                val imgPath = if (vision) awaitVisionImagePath() else null
+                val imgB64 = imgPath?.let {
+                    runCatching { android.util.Base64.encodeToString(java.io.File(it).readBytes(), android.util.Base64.NO_WRAP) }.getOrNull()
+                }
+                if (vision) main.post { if (gen == turnId) ui(State.THINKING, "THINKING", "⏳  Thinking…", "“$t”", userImg = imgPath) }
                 val sb = StringBuilder()
                 val sentenceBuf = StringBuilder()
                 val chunkTts = cfg.speakAloud && cfg.ttsMode == Config.TtsMode.SYSTEM && tts.isReady()
                 var announced = false
                 var lastDisplay = 0L
 
-                val full = gateway.chatStream(t, onStatus = { tool ->
+                val full = gateway.chatStream(t, imgB64, onStatus = { tool ->
                     // Agent is running a tool before it starts writing — surface it on the Thinking screen.
                     main.post { if (gen == turnId && state == State.THINKING) ui(State.THINKING, "THINKING", "🔧  $tool", "“$t”") }
                 }) { delta ->
@@ -341,7 +384,7 @@ class PttService : Service() {
                 val fullClean = stripMarkdown(full)
                 lastReply = fullClean
                 History.add(this, t, fullClean)
-                Conversation.add(this, cfg.sessionKey, Conversation.USER, t)
+                Conversation.add(this, cfg.sessionKey, Conversation.USER, t, image = imgPath)
                 Conversation.add(this, cfg.sessionKey, Conversation.ASSISTANT, fullClean)
                 // Async: if you fired this and walked away (chat page not open), ping you with the result.
                 if (cfg.notifyReplies && !attached) main.post { notifyReply(t, fullClean) }
@@ -373,6 +416,7 @@ class PttService : Service() {
             Intent(ACTION_STATE).setPackage(packageName)
                 .putExtra("phase", "SPEAKING").putExtra("body", text)
                 .putExtra("recap", lastTranscript).putExtra("done", false)
+                .apply { visionImagePath?.let { putExtra("userImg", it) } }   // keep the photo on the bubble
         )
     }
 
@@ -437,6 +481,7 @@ class PttService : Service() {
             Intent(ACTION_STATE).setPackage(packageName)
                 .putExtra("phase", phase).putExtra("body", answer)
                 .putExtra("recap", lastTranscript).putExtra("done", false)
+                .apply { visionImagePath?.let { putExtra("userImg", it) } }
         )
         updateNotif()
     }
@@ -444,9 +489,10 @@ class PttService : Service() {
     private fun onCancel() {
         if (armed) {
             armed = false
-            main.removeCallbacks(micOpenRunnable); main.removeCallbacks(showListeningRunnable); main.removeCallbacks(startTurnRunnable)
+            main.removeCallbacks(startTurnRunnable)
             if (micOpened) { cancelMic(); micOpened = false }   // pre-hold cancel: drop any early pre-warm
         }
+        if (visionTurn) { visionTurn = false; visionLatch?.countDown(); Thread { runCatching { Motor.set(Motor.STOW) } }.start() }
         turnId++                        // orphan the in-flight turn: late transcript/stream is discarded
         when (state) {
             // LISTENING: safe to hard-stop capture. THINKING: don't touch file-STT mid-transcribe
@@ -471,23 +517,23 @@ class PttService : Service() {
     }
 
     // ---- UI (PttActivity) ----
-    private fun showPanel() {
+    private fun showPanel(phase: String = "LISTENING", status: String = "🎙️  Listening…") {
         runCatching {
             startActivity(
                 Intent(this, PttActivity::class.java)
-                    .putExtra("status", "🎙️  Listening…").putExtra("phase", "LISTENING")
+                    .putExtra("status", status).putExtra("phase", phase)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             )
         }
     }
 
-    private fun ui(s: State, phase: String, status: String, body: String) {
+    private fun ui(s: State, phase: String, status: String, body: String, userImg: String? = null) {
         state = s
         remember(phase, status, body)
-        sendBroadcast(
-            Intent(ACTION_STATE).setPackage(packageName)
-                .putExtra("phase", phase).putExtra("status", status).putExtra("body", body).putExtra("done", false)
-        )
+        val i = Intent(ACTION_STATE).setPackage(packageName)
+            .putExtra("phase", phase).putExtra("status", status).putExtra("body", body).putExtra("done", false)
+        if (userImg != null) i.putExtra("userImg", userImg)   // vision turn: the chat page shows the photo
+        sendBroadcast(i)
         updateNotif()
     }
 
@@ -502,6 +548,7 @@ class PttService : Service() {
             Intent(ACTION_STATE).setPackage(packageName)
                 .putExtra("phase", lastPhase).putExtra("status", lastStatus)
                 .putExtra("body", lastBody).putExtra("recap", lastTranscript).putExtra("done", false)
+                .apply { visionImagePath?.let { putExtra("userImg", it) } }
         )
     }
 

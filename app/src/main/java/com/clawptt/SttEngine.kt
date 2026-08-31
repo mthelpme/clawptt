@@ -169,6 +169,12 @@ class SttEngine(private val ctx: Context, private val cfg: Config) {
         val body = MultipartBody.Builder().setType(MultipartBody.FORM)
             .addFormDataPart("model", model)
             .addFormDataPart("file", "audio.wav", wav.toRequestBody("audio/wav".toMediaType()))
+            .apply {
+                // Pin the language (default "en") so silent lead-in can't flip the transcript to another
+                // language; temperature 0 makes Whisper less prone to hallucinating stock phrases on silence.
+                if (cfg.sttLanguage.isNotBlank()) addFormDataPart("language", cfg.sttLanguage)
+                addFormDataPart("temperature", "0")
+            }
             .build()
         val req = Request.Builder().url(url).addHeader("Authorization", auth).post(body).build()
         http.newCall(req).execute().use { resp ->

@@ -22,16 +22,19 @@ object Conversation {
     const val USER = "user"
     const val ASSISTANT = "assistant"
 
-    data class Msg(val role: String, val text: String, val time: Long)
+    data class Msg(val role: String, val text: String, val time: Long, val image: String? = null)
     data class Conv(val key: String, val title: String, val updatedAt: Long, val count: Int)
 
     private fun prefs(ctx: Context) = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
     private fun msgKey(key: String) = "msgs_$key"
 
-    fun add(ctx: Context, key: String, role: String, text: String) {
-        if (text.isBlank() || key.isBlank()) return
+    /** `image` = a local file path (a captured vision photo, or a downloaded assistant image); optional. */
+    fun add(ctx: Context, key: String, role: String, text: String, image: String? = null) {
+        if ((text.isBlank() && image == null) || key.isBlank()) return
         val arr = JSONArray(prefs(ctx).getString(msgKey(key), "[]"))
-        arr.put(JSONObject().put("r", role).put("t", text).put("ts", System.currentTimeMillis()))
+        val rec = JSONObject().put("r", role).put("t", text).put("ts", System.currentTimeMillis())
+        if (image != null) rec.put("img", image)
+        arr.put(rec)
         val trimmed = if (arr.length() <= CAP) arr else JSONArray().apply {
             for (i in (arr.length() - CAP) until arr.length()) put(arr.getJSONObject(i))
         }
@@ -43,7 +46,7 @@ object Conversation {
         val arr = JSONArray(prefs(ctx).getString(msgKey(key), "[]"))
         return (0 until arr.length()).map {
             val o = arr.getJSONObject(it)
-            Msg(o.optString("r", USER), o.optString("t"), o.optLong("ts"))
+            Msg(o.optString("r", USER), o.optString("t"), o.optLong("ts"), o.optString("img").ifBlank { null })
         }
     }
 

@@ -6,18 +6,34 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.content.res.ColorStateList
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.graphics.SurfaceTexture
 import android.graphics.Typeface
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
 import android.media.AudioManager
+import android.media.ImageReader
+import android.graphics.ImageFormat
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
 import android.text.TextUtils
+import android.util.Size
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.Surface
+import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
@@ -29,6 +45,8 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
+import java.io.File
+import java.io.FileOutputStream
 
 /**
  * openclaw PTT panel. Show-when-locked, keep-screen-on. Status / center / action skeleton.
@@ -55,6 +73,23 @@ class PttActivity : Activity() {
     private lateinit var audio: AudioManager
     private lateinit var volSlider: SeekBar
     private var answerScroll: ScrollView? = null   // set on the answer screen so the wheel scrolls it
+
+    // ---- Vision mode camera (only alive during a VISION turn) ----
+    private var visionPreview: TextureView? = null
+    private var cameraDevice: CameraDevice? = null
+    private var captureSession: CameraCaptureSession? = null
+    private var imageReader: ImageReader? = null
+    private var camThread: HandlerThread? = null
+    private var camHandler: Handler? = null
+    private var previewSurface: Surface? = null
+    private var previewSize = Size(1280, 960)
+    private var jpegSize = Size(1280, 960)
+    private var sensorOrientation = 90
+    private var sessionReady = false
+    private var pendingCaptureTurn = -1     // capture requested before the session was ready
+    private var captureTurn = 0
+    @Volatile private var visionCapturing = false   // still-capture in flight → don't tear the camera down
+    private val visionFacing = Motor.REAR   // rear = points at the scene, upright
 
     private val ui = Handler(Looper.getMainLooper())
     private var breathe: ValueAnimator? = null
@@ -101,6 +136,9 @@ class PttActivity : Activity() {
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(c: Context?, i: Intent?) {
             if (i?.getBooleanExtra("done", false) == true) { finish(); return }
+            // Vision: the service asks us to snap the still on button-release, without re-rendering
+            // (which would tear down the open camera before we can capture).
+            if (i?.getBooleanExtra("visionCapture", false) == true) { captureStill(i.getIntExtra("turn", 0)); return }
             render(i?.getStringExtra("phase") ?: "LISTENING",
                 i?.getStringExtra("status") ?: "", i?.getStringExtra("body") ?: "",
                 i?.getStringExtra("recap") ?: "")
@@ -177,11 +215,16 @@ class PttActivity : Activity() {
     }
 
     private fun render(phase: String, status: String, body: String, recap: String) {
+        // Re-entering VISION while it's already showing (e.g. a duplicate intent + broadcast) must NOT
+        // rebuild the preview / reopen the camera.
+        if (phase == "VISION" && renderedPhase == "VISION" && visionPreview != null) return
         stopBreathe(); ui.removeCallbacks(timerTick); ui.removeCallbacks(thinkTick)
         statusTimer.visibility = View.GONE; cancelBtn.visibility = View.GONE; chatBtn.visibility = View.GONE
+        if (renderedPhase == "VISION" && phase != "VISION" && !visionCapturing) closeVisionCamera()   // leaving vision → release the camera (unless a shot is mid-flight)
         center.removeAllViews(); actions.removeAllViews(); detach(mascot); detach(glow)
         if (phase != "SPEAKING" && phase != "READ") volSlider.visibility = View.GONE   // only on the answer screen
         when (phase) {
+            "VISION" -> renderVision(body)
             "LISTENING" -> renderListening(body)
             "THINKING" -> {
                 if (renderedPhase != "THINKING") thinkStart = SystemClock.elapsedRealtime()  // keep counting across tool updates
@@ -295,7 +338,12 @@ class PttActivity : Activity() {
         }
         doc.addView(spacer(10)); doc.addView(rule()); doc.addView(spacer(10))
 
-        val answerView = bodyText(answer, C(R.color.oc_text_bright), 12.5f, 9999, 999).apply { gravity = Gravity.START }
+        val answerView = bodyText(answer, C(R.color.oc_text_bright), 12.5f, 9999, 999).apply {
+            gravity = Gravity.START
+            setLinkTextColor(C(R.color.oc_accent_light))
+            android.text.util.Linkify.addLinks(this, android.text.util.Linkify.WEB_URLS)   // make URLs tappable
+            movementMethod = android.text.method.LinkMovementMethod.getInstance()
+        }
         doc.addView(ScrollView(this).apply { addView(answerView); isVerticalScrollBarEnabled = true; answerScroll = this },
             LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         center.addView(doc, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
@@ -320,6 +368,176 @@ class PttActivity : Activity() {
         block.addView(spacer(10)); block.addView(bodyText(msg, C(R.color.oc_text_tertiary), 10.5f, 340, 4))
         center.addView(block, centerParams())
         actions.addView(btn("Close", 0, C(R.color.oc_text_secondary), C(R.color.oc_stroke)) { send(PttService.ACTION_DISMISS); finish() }, full())
+    }
+
+    // ---------- vision (camera preview + still capture) ----------
+    private fun renderVision(partial: String) {
+        root.background = Ui.bgGradient(C(R.color.oc_bg_listen_top), C(R.color.oc_bg_listen_mid))
+        setStatus(C(R.color.oc_sage_pale), "vision · aim & speak", C(R.color.oc_sage_light))
+        listenStart = SystemClock.elapsedRealtime(); statusTimer.visibility = View.VISIBLE; ui.post(timerTick)
+        sessionReady = false; pendingCaptureTurn = -1
+
+        val tv = TextureView(this)
+        visionPreview = tv
+        tv.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+            override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) { openVisionCamera() }
+            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) { configureTransform(w, h) }
+            override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean = true
+        }
+        val frame = FrameLayout(this).apply {
+            background = Ui.card(this@PttActivity, C(R.color.oc_surface), 16f)
+            setPadding(dp(3f), dp(3f), dp(3f), dp(3f)); clipToOutline = true
+            addView(tv, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        }
+        center.addView(frame, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT, Gravity.CENTER).apply {
+            val m = dp(4f); setMargins(m, m, m, m)
+        })
+        if (partial.isNotBlank()) {
+            center.addView(bodyText(partial, C(R.color.oc_transcript), 12f, 340, 2).apply {
+                setPadding(dp(10f), dp(8f), dp(10f), dp(8f)); background = Ui.card(this@PttActivity, C(R.color.oc_bg), 10f)
+            }, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = dp(12f) })
+        }
+        startBreathe(2400)
+        actions.addView(circleIconBtn(R.drawable.ic_close, C(R.color.oc_sage_pale), 22f) {
+            send(PttService.ACTION_CANCEL); finish()
+        }, LinearLayout.LayoutParams(dp(54f), dp(54f)))
+    }
+
+    private fun startCamThread() {
+        if (camThread != null) return
+        camThread = HandlerThread("clawptt-cam").also { it.start() }
+        camHandler = Handler(camThread!!.looper)
+    }
+
+    private fun openVisionCamera() {
+        if (checkSelfPermission(android.Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            send(PttService.ACTION_VISION_NO_CAMERA); return   // can't prompt over the lock screen → voice fallback
+        }
+        startCamThread()
+        val cm = getSystemService(CameraManager::class.java)
+        runCatching {
+            val id = cm.cameraIdList.firstOrNull() ?: run { send(PttService.ACTION_VISION_NO_CAMERA); return }
+            val chars = cm.getCameraCharacteristics(id)
+            sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+            val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            map?.getOutputSizes(ImageFormat.JPEG)?.let { jpegSize = pickSize(it, 1280) }
+            map?.getOutputSizes(SurfaceTexture::class.java)?.let { previewSize = pickSize(it, 1280) }
+            imageReader = ImageReader.newInstance(jpegSize.width, jpegSize.height, ImageFormat.JPEG, 2)
+                .apply { setOnImageAvailableListener(readerListener, camHandler) }
+            val st = visionPreview?.surfaceTexture ?: return
+            st.setDefaultBufferSize(previewSize.width, previewSize.height)
+            previewSurface = Surface(st)
+            ui.post { configureTransform(visionPreview?.width ?: 0, visionPreview?.height ?: 0) }
+            cm.openCamera(id, deviceCb, camHandler)
+        }.onFailure {
+            android.util.Log.w("ClawPTT", "vision openCamera failed: ${it.message}"); send(PttService.ACTION_VISION_NO_CAMERA)
+        }
+    }
+
+    private val deviceCb = object : CameraDevice.StateCallback() {
+        override fun onOpened(dev: CameraDevice) {
+            cameraDevice = dev
+            runCatching { dev.createCaptureSession(listOfNotNull(previewSurface, imageReader?.surface), sessionCb, camHandler) }
+                .onFailure { android.util.Log.w("ClawPTT", "vision session create failed: ${it.message}") }
+        }
+        override fun onDisconnected(dev: CameraDevice) { dev.close(); if (cameraDevice === dev) cameraDevice = null }
+        override fun onError(dev: CameraDevice, e: Int) {
+            dev.close(); if (cameraDevice === dev) cameraDevice = null; android.util.Log.w("ClawPTT", "vision camera error $e")
+        }
+    }
+
+    private val sessionCb = object : CameraCaptureSession.StateCallback() {
+        override fun onConfigured(s: CameraCaptureSession) {
+            captureSession = s
+            val dev = cameraDevice ?: return
+            val ps = previewSurface ?: return
+            runCatching {
+                val req = dev.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                    addTarget(ps); set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                }
+                s.setRepeatingRequest(req.build(), null, camHandler)
+                sessionReady = true
+                if (pendingCaptureTurn >= 0) { val t = pendingCaptureTurn; pendingCaptureTurn = -1; captureStill(t) }
+            }.onFailure { android.util.Log.w("ClawPTT", "vision preview start failed: ${it.message}") }
+        }
+        override fun onConfigureFailed(s: CameraCaptureSession) { android.util.Log.w("ClawPTT", "vision session config failed") }
+    }
+
+    private fun captureStill(turn: Int) {
+        val dev = cameraDevice; val s = captureSession; val reader = imageReader
+        if (dev == null || s == null || reader == null || !sessionReady) {
+            android.util.Log.i("ClawPTT", "vision capture deferred (session not ready) turn=$turn"); pendingCaptureTurn = turn; return
+        }
+        captureTurn = turn; visionCapturing = true
+        android.util.Log.i("ClawPTT", "vision captureStill turn=$turn")
+        runCatching {
+            val req = dev.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                addTarget(reader.surface)
+                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                set(CaptureRequest.JPEG_ORIENTATION, 0)   // we rotate the saved bitmap ourselves
+            }
+            s.capture(req.build(), null, camHandler)
+        }.onFailure {
+            android.util.Log.w("ClawPTT", "vision capture failed: ${it.message}"); visionCapturing = false; send(PttService.ACTION_VISION_NO_CAMERA)
+        }
+    }
+
+    private val readerListener = ImageReader.OnImageAvailableListener { r ->
+        val img = r.acquireLatestImage() ?: return@OnImageAvailableListener
+        val bytes = try { val b = img.planes[0].buffer; ByteArray(b.remaining()).also { b.get(it) } } finally { img.close() }
+        val path = saveVisionJpeg(bytes)
+        visionCapturing = false
+        if (path != null) startService(Intent(this, PttService::class.java)
+            .setAction(PttService.ACTION_VISION_IMAGE).putExtra("path", path).putExtra("turn", captureTurn))
+        else send(PttService.ACTION_VISION_NO_CAMERA)
+        ui.post { closeVisionCamera() }
+    }
+
+    /** Decode → rotate upright → downscale ≤1024 → JPEG q80 → cacheDir. Returns absolute path or null. */
+    private fun saveVisionJpeg(bytes: ByteArray): String? = runCatching {
+        var bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+        // The ImageReader JPEG is NOT auto-rotated (unlike the preview): the rear frame arrives 90° off,
+        // so rotate it upright. FRONT is a further 180° (the flipped lens).
+        val rot = if (visionFacing == Motor.FRONT) 270 else 90
+        val m = Matrix().apply { if (rot != 0) postRotate(rot.toFloat()) }
+        val scale = minOf(1f, 1024f / maxOf(bmp.width, bmp.height))
+        if (scale < 1f) m.postScale(scale, scale)
+        if (!m.isIdentity) bmp = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+        val f = File(cacheDir, "vision_$captureTurn.jpg")
+        FileOutputStream(f).use { bmp.compress(Bitmap.CompressFormat.JPEG, 80, it) }
+        android.util.Log.i("ClawPTT", "vision jpeg saved ${f.length()}B ${bmp.width}x${bmp.height} rot=$rot -> ${f.absolutePath}")
+        f.absolutePath
+    }.getOrNull()
+
+    private fun pickSize(sizes: Array<Size>, target: Int): Size =
+        sizes.filter { maxOf(it.width, it.height) <= target * 1.5 }.maxByOrNull { it.width.toLong() * it.height }
+            ?: sizes.minByOrNull { maxOf(it.width, it.height) } ?: Size(1280, 960)
+
+    /**
+     * The framework already presents the rear preview rotated upright (portrait), so we don't rotate —
+     * we only fix the aspect: center-crop the portrait content (sensorH × sensorW) to FILL the view,
+     * which the default fill-stretch otherwise squeezes.
+     */
+    private fun configureTransform(viewW: Int, viewH: Int) {
+        val tv = visionPreview ?: return
+        if (viewW == 0 || viewH == 0) return
+        val dispW = previewSize.height.toFloat()   // upright (portrait) width  = sensor height
+        val dispH = previewSize.width.toFloat()    // upright (portrait) height = sensor width
+        val fill = maxOf(viewW / dispW, viewH / dispH)
+        val m = Matrix()
+        m.postScale((dispW * fill) / viewW, (dispH * fill) / viewH, viewW / 2f, viewH / 2f)
+        tv.setTransform(m)
+    }
+
+    private fun closeVisionCamera() {
+        sessionReady = false; pendingCaptureTurn = -1
+        runCatching { captureSession?.close() }; captureSession = null
+        runCatching { cameraDevice?.close() }; cameraDevice = null
+        runCatching { imageReader?.close() }; imageReader = null
+        runCatching { previewSurface?.release() }; previewSurface = null
+        camThread?.quitSafely(); camThread = null; camHandler = null
+        visionPreview = null
     }
 
     // ---------- blocks ----------
@@ -464,12 +682,22 @@ class PttActivity : Activity() {
         return super.dispatchKeyEvent(event)
     }
 
+    // singleTop: a new turn (esp. a vision turn started from the answer/chat screen) re-delivers the
+    // intent here instead of onCreate — render from its phase so we return to the camera view.
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        render(intent.getStringExtra("phase") ?: "LISTENING",
+            intent.getStringExtra("status") ?: "", intent.getStringExtra("body") ?: "",
+            intent.getStringExtra("recap") ?: "")
+    }
+
     override fun onResume() {
         super.onResume()
         val f = IntentFilter(PttService.ACTION_STATE)
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(receiver, f, Context.RECEIVER_NOT_EXPORTED)
         else @Suppress("UnspecifiedRegisterReceiverFlag") registerReceiver(receiver, f)
     }
-    override fun onPause() { super.onPause(); runCatching { unregisterReceiver(receiver) } }
-    override fun onDestroy() { super.onDestroy(); stopBreathe(); ui.removeCallbacks(timerTick) }
+    override fun onPause() { super.onPause(); runCatching { unregisterReceiver(receiver) }; closeVisionCamera() }
+    override fun onDestroy() { super.onDestroy(); stopBreathe(); ui.removeCallbacks(timerTick); closeVisionCamera() }
 }

@@ -119,6 +119,13 @@ class Config(context: Context) {
         get() = prefs.getString("veniceSttModel", "fal-ai/wizper")!!
         set(v) = prefs.edit().putString("veniceSttModel", v).apply()
 
+    // Whisper transcription language hint. Default "en" so silence/aiming pauses can't flip the
+    // transcript to another language (Whisper hallucinates "ありがとうございました" on near-silent audio).
+    // Blank = let Whisper auto-detect.
+    var sttLanguage: String
+        get() = prefs.getString("sttLanguage", "en")!!
+        set(v) = prefs.edit().putString("sttLanguage", v).apply()
+
     // Pre-generate + cache the reply audio in the background when "Speak replies aloud" is off
     var preGenAudio: Boolean
         get() = prefs.getBoolean("preGenAudio", false)

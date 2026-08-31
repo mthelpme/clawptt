@@ -2,6 +2,7 @@ package com.clawptt
 
 import android.app.Dialog
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.text.InputType
@@ -12,6 +13,8 @@ import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.Window
 import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -53,6 +56,30 @@ object Dialogs {
             }
         }
         return dialog to col
+    }
+
+    /** Full-screen tap-to-enlarge image viewer (tap anywhere or Back to dismiss). */
+    fun image(ctx: Context, path: String) {
+        val bmp = runCatching { BitmapFactory.decodeFile(path) }.getOrNull() ?: return
+        val iv = ImageView(ctx).apply {
+            setImageBitmap(bmp); adjustViewBounds = true; scaleType = ImageView.ScaleType.FIT_CENTER
+        }
+        val frame = FrameLayout(ctx).apply {
+            setBackgroundColor(Color.parseColor("#EE000000"))
+            addView(iv, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT).apply {
+                val m = dp(ctx, 8f); setMargins(m, m, m, m); gravity = Gravity.CENTER
+            })
+        }
+        val dialog = Dialog(ctx).apply {
+            requestWindowFeature(Window.FEATURE_NO_TITLE)
+            setContentView(frame)
+            window?.apply {
+                setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+                setLayout(MATCH_PARENT, MATCH_PARENT); setDimAmount(0.9f)
+            }
+        }
+        frame.setOnClickListener { dialog.dismiss() }
+        dialog.show()
     }
 
     private fun titleView(ctx: Context, text: String) = TextView(ctx).apply {

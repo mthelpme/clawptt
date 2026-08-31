@@ -19,6 +19,7 @@ import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.graphics.BitmapFactory
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -63,6 +64,7 @@ class ConversationActivity : AppCompatActivity() {
     private var pendingCard: LinearLayout? = null    // assistant bubble being built this turn
     private var seededCount = 0                       // #messages last rendered, to detect background turns
     private var pendingText: TextView? = null        // its answer TextView (null while "thinking")
+    private var pendingUserImage: String? = null     // this turn's captured photo path (vision), from the broadcast
     private val thinkingAnims = ArrayList<ValueAnimator>()
     private var hintView: View? = null               // the empty-state hint, removed on first turn
 
@@ -71,6 +73,7 @@ class ConversationActivity : AppCompatActivity() {
             if (i == null) return
             if (i.getBooleanExtra("finishUi", false)) { finish(); return }      // lock gesture: leave for the clock
             if (i.getBooleanExtra("done", false)) { onTurnAborted(); return }  // clear live state, don't dismiss
+            pendingUserImage = i.getStringExtra("userImg")?.ifBlank { null }   // vision turn's photo (else null)
             onState(
                 i.getStringExtra("phase") ?: "",
                 i.getStringExtra("status") ?: "",
@@ -224,9 +227,10 @@ class ConversationActivity : AppCompatActivity() {
         for (m in msgs) {
             if (m.role == Conversation.ASSISTANT) {
                 val card = newAssistantCard()
-                card.addView(answerText(m.text))
+                m.image?.let { assistantImageView(it) }?.let { card.addView(it) }   // inbound image (Phase 2b)
+                if (m.text.isNotBlank()) card.addView(answerText(m.text))
             } else {
-                addUserBubble(m.text)
+                addUserBubble(m.text, m.image)
             }
         }
         hintView = null
@@ -276,11 +280,15 @@ class ConversationActivity : AppCompatActivity() {
                 statusLabel.removeCallbacks(thinkTick); statusLabel.post(thinkTick)  // single ticker instance
             }
             "SPEAKING" -> {
-                if (turnActive) { ensureUserBubble(recap); showAssistantText(body) }  // recap is the fallback source
+                // Adopt a turn we joined mid-stream (page opened after THINKING) so it renders live —
+                // recap is the question source, and the broadcast carries the vision photo via userImg.
+                if (!turnActive) { turnActive = true; userBubbleAdded = false; clearPlaceholderIfAny() }
+                ensureUserBubble(recap); showAssistantText(body)
                 setStatus(C(R.color.oc_accent_light), "Speaking…", stop = true)
             }
             "READ" -> {
                 if (turnActive) { ensureUserBubble(recap); showAssistantText(body); finishTurn() }
+                else if (Conversation.all(this, cfg.sessionKey).size != seededCount) seed()  // missed it live → re-seed from store
                 clearStatus()
             }
             "MSG" -> {
@@ -308,7 +316,7 @@ class ConversationActivity : AppCompatActivity() {
     private fun ensureUserBubble(source: String) {
         if (userBubbleAdded) return
         val q = unquote(source)
-        if (q.isNotEmpty()) { addUserBubble(q); userBubbleAdded = true }
+        if (q.isNotEmpty() || pendingUserImage != null) { addUserBubble(q, pendingUserImage); userBubbleAdded = true }
     }
 
     private fun unquote(s: String) = s.trim().trim('“', '”', '"').trim()
@@ -350,17 +358,59 @@ class ConversationActivity : AppCompatActivity() {
     }
 
     // ---- bubbles ----
-    private fun addUserBubble(text: String) {
-        val tv = TextView(this).apply {
+    private fun addUserBubble(text: String, image: String? = null) {
+        val tv = if (text.isBlank()) null else TextView(this).apply {
             this.text = text; typeface = Ui.figtree(this@ConversationActivity)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f * cfg.chatTextScale); setTextColor(C(R.color.oc_transcript))
             setLineSpacing(0f, 1.35f); maxWidth = bubbleMaxWidth
             background = Ui.card(this@ConversationActivity, C(R.color.oc_sage_dark), 14f)
             setPadding(dp(14f), dp(11f), dp(14f), dp(11f))
         }
-        list.addView(tv, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+        val lp = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
             gravity = Gravity.END; topMargin = dp(8f); bottomMargin = dp(2f); leftMargin = dp(40f)
+        }
+        val photo = image?.let { userImageView(it) }
+        if (photo == null) { if (tv != null) list.addView(tv, lp); return }
+        // Photo (vision turn) above the transcript, both right-aligned in a column.
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.END }
+        col.addView(photo)
+        if (tv != null) col.addView(tv, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+            gravity = Gravity.END; topMargin = dp(4f)
         })
+        list.addView(col, lp)
+    }
+
+    /** A framed, tap-to-enlarge thumbnail for a local image path (null if the file is gone). */
+    private fun userImageView(path: String): ImageView? {
+        val bmp = decodeDownscaled(path, 1024) ?: return null
+        return ImageView(this).apply {
+            setImageBitmap(bmp)
+            adjustViewBounds = true; scaleType = ImageView.ScaleType.FIT_CENTER
+            maxWidth = bubbleMaxWidth; maxHeight = dp(300f)
+            background = Ui.card(this@ConversationActivity, C(R.color.oc_sage_dark), 12f)
+            val p = dp(3f); setPadding(p, p, p, p)
+            setOnClickListener { Dialogs.image(this@ConversationActivity, path) }
+        }
+    }
+
+    /** Framed, tap-to-enlarge image for an assistant bubble (inbound image); null if the file is gone. */
+    private fun assistantImageView(path: String): ImageView? {
+        val bmp = decodeDownscaled(path, 1024) ?: return null
+        return ImageView(this).apply {
+            setImageBitmap(bmp)
+            adjustViewBounds = true; scaleType = ImageView.ScaleType.FIT_CENTER
+            maxWidth = bubbleMaxWidth; maxHeight = dp(300f)
+            setOnClickListener { Dialogs.image(this@ConversationActivity, path) }
+        }
+    }
+
+    /** Decode a bitmap downscaled to ~maxDim to keep chat memory bounded. */
+    private fun decodeDownscaled(path: String, maxDim: Int): android.graphics.Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, bounds)
+        var s = 1
+        while (maxOf(bounds.outWidth, bounds.outHeight) / s > maxDim) s *= 2
+        return BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = s })
     }
 
     private fun newAssistantCard(): LinearLayout {
@@ -390,9 +440,12 @@ class ConversationActivity : AppCompatActivity() {
     }
 
     private fun answerText(text: String) = TextView(this).apply {
+        autoLinkMask = android.text.util.Linkify.WEB_URLS   // detect URLs; re-applies on every setText (streaming)
+        setLinkTextColor(C(R.color.oc_accent_light))
         this.text = text; typeface = Ui.figtree(this@ConversationActivity)
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f * cfg.chatTextScale); setTextColor(C(R.color.oc_text_bright))
         setLineSpacing(0f, 1.4f)
+        movementMethod = android.text.method.LinkMovementMethod.getInstance()   // makes links tappable
         isLongClickable = true
         setOnLongClickListener { showAnswerMenu(this.text.toString()); true }   // Copy / Play again
     }

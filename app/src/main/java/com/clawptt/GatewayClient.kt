@@ -36,14 +36,21 @@ class GatewayClient(private val cfg: Config) {
      * Streams the reply via SSE. Calls onDelta for each token as it arrives; returns the full
      * text when the stream ends. Blocking; call off the main thread.
      */
-    fun chatStream(userText: String, onStatus: (String) -> Unit = {}, onDelta: (String) -> Unit): String {
+    fun chatStream(userText: String, imageB64: String? = null, onStatus: (String) -> Unit = {}, onDelta: (String) -> Unit): String {
+        // Plain string content for a voice turn; a multimodal parts array when a photo is attached
+        // (vision mode). OpenClaw accepts image_url with a base64 data URI — JPEG, ≤10MB.
+        val userContent: Any = if (imageB64 != null) JSONArray()
+            .put(JSONObject().put("type", "text").put("text", userText))
+            .put(JSONObject().put("type", "image_url")
+                .put("image_url", JSONObject().put("url", "data:image/jpeg;base64,$imageB64")))
+        else userText
         val body = JSONObject().apply {
             put("model", cfg.model)
             put("stream", true)
             put("user", cfg.sessionKey)
             put("messages", JSONArray().apply {
                 put(JSONObject().put("role", "system").put("content", cfg.systemPrompt))
-                put(JSONObject().put("role", "user").put("content", userText))
+                put(JSONObject().put("role", "user").put("content", userContent))
             })
         }
         val builder = Request.Builder()
