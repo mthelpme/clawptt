@@ -186,6 +186,21 @@ class Config(context: Context) {
         get() = prefs.getBoolean("airplaneSetByUs", false)
         set(v) = prefs.edit().putBoolean("airplaneSetByUs", v).apply()
 
+    // Natural scrolling: invert the R1 wheel so wheel-up moves the page DOWN (Apple-style). Default off.
+    var naturalScroll: Boolean
+        get() = prefs.getBoolean("naturalScroll", false)
+        set(v) = prefs.edit().putBoolean("naturalScroll", v).apply()
+
+    // Haptic feedback on hold-commit / photo-snap. Default on.
+    var haptics: Boolean
+        get() = prefs.getBoolean("haptics", true)
+        set(v) = prefs.edit().putBoolean("haptics", v).apply()
+
+    // How long to hold the side button before a talk-turn commits (ms). User-tunable; default 450.
+    var holdThresholdMs: Int
+        get() = prefs.getInt("holdThresholdMs", 450)
+        set(v) = prefs.edit().putInt("holdThresholdMs", v).apply()
+
     val isConfigured: Boolean get() = baseUrl.isNotEmpty() && token.isNotEmpty()
 
     /**

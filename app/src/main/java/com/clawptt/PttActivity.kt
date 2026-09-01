@@ -45,6 +45,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
+import android.widget.Toast
 import java.io.File
 import java.io.FileOutputStream
 
@@ -67,12 +68,19 @@ class PttActivity : Activity() {
     private lateinit var statusTimer: TextView
     private lateinit var cancelBtn: View        // circular X, top-right on the Thinking screen
     private lateinit var chatBtn: View          // circular chat bubble next to it (hand off to chat page)
+    private lateinit var muteBtn: View          // circular speaker toggle on the Thinking screen (speak-aloud)
+    private lateinit var muteBtnIcon: ImageView
     private lateinit var center: FrameLayout
     private lateinit var actions: LinearLayout
     private lateinit var mascot: ImageView
     private lateinit var glow: View
     private lateinit var audio: AudioManager
     private lateinit var volSlider: SeekBar
+    private lateinit var volWrap: View          // vertical volume column shown to the right of the answer
+    private var volShown = false                // whether the volume column is up (answer screen only)
+    private var lastAnsSpeaking = false; private var lastAnsText = ""; private var lastAnsRecap = ""  // to re-render on toggle
+    private var answerRowRef: LinearLayout? = null   // the answer's horizontal row, so we can add/remove the volume column live
+    private val hideVol = Runnable { if (volShown) { volShown = false; detach(volWrap) } }   // auto-hide, no re-render
     private var answerScroll: ScrollView? = null   // set on the answer screen so the wheel scrolls it
 
     // ---- Vision mode camera (only alive during a VISION turn) ----
@@ -173,12 +181,25 @@ class PttActivity : Activity() {
         cancelBtn = circleIconBtn(R.drawable.ic_close, C(R.color.oc_text_secondary)) {
             send(PttService.ACTION_CANCEL); finish()
         }.apply { visibility = View.GONE }
+        // Speaker toggle: flips "Speak replies aloud" so you can mute the incoming reply mid-think.
+        muteBtnIcon = ImageView(this)
+        muteBtn = FrameLayout(this).apply {
+            background = Ui.pillStroke(this@PttActivity, C(R.color.oc_stroke))
+            addView(muteBtnIcon, FrameLayout.LayoutParams(dp(16f), dp(16f), Gravity.CENTER))
+            isClickable = true
+            setOnClickListener {
+                cfg.speakAloud = !cfg.speakAloud; updateMuteBtnIcon()
+                Toast.makeText(this@PttActivity, if (cfg.speakAloud) "Speaking replies aloud" else "Muted — text only", Toast.LENGTH_SHORT).show()
+            }
+            visibility = View.GONE
+        }
         statusRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
             addView(statusDot, LinearLayout.LayoutParams(dp(9f), dp(9f)).apply { rightMargin = dp(9f) })
             addView(statusLabel)
             addView(statusTimer, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-            addView(chatBtn, LinearLayout.LayoutParams(dp(32f), dp(32f)).apply { leftMargin = dp(10f) })
+            addView(muteBtn, LinearLayout.LayoutParams(dp(32f), dp(32f)).apply { leftMargin = dp(8f) })
+            addView(chatBtn, LinearLayout.LayoutParams(dp(32f), dp(32f)).apply { leftMargin = dp(8f) })
             addView(cancelBtn, LinearLayout.LayoutParams(dp(32f), dp(32f)).apply { leftMargin = dp(8f) })
         }
         center = FrameLayout(this).apply { clipChildren = false }
@@ -187,14 +208,14 @@ class PttActivity : Activity() {
         glow = View(this)
         mascot = ImageView(this).apply { setImageResource(R.drawable.mascot); scaleType = ImageView.ScaleType.FIT_CENTER }
 
-        // Persistent volume slider (lives in root so streaming re-renders don't rebuild/reset it).
+        // Vertical, wheel-driven volume slider — placed to the right of the answer when shown (below).
         audio = getSystemService(AudioManager::class.java)
         volSlider = SeekBar(this).apply {
             max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
             progress = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
             val tint = ColorStateList.valueOf(C(R.color.oc_accent))
             progressTintList = tint; thumbTintList = tint
-            setPadding(dp(28f), dp(2f), dp(28f), dp(6f)); visibility = View.GONE
+            rotation = 270f   // vertical: bottom = min, top = max
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar, p: Int, fromUser: Boolean) {
                     if (fromUser) audio.setStreamVolume(AudioManager.STREAM_MUSIC, p, 0)
@@ -203,10 +224,14 @@ class PttActivity : Activity() {
                 override fun onStopTrackingTouch(sb: SeekBar) {}
             })
         }
+        volWrap = FrameLayout(this).apply {
+            clipChildren = false; clipToPadding = false
+            background = Ui.card(this@PttActivity, C(R.color.oc_surface), 22f)
+            addView(volSlider, FrameLayout.LayoutParams(dp(190f), WRAP_CONTENT, Gravity.CENTER))
+        }
 
         root.addView(statusRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         root.addView(center, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
-        root.addView(volSlider, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
         root.addView(actions, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(14f) })
         setContentView(root)
 
@@ -220,10 +245,10 @@ class PttActivity : Activity() {
         // rebuild the preview / reopen the camera.
         if (phase == "VISION" && renderedPhase == "VISION" && visionPreview != null) return
         stopBreathe(); ui.removeCallbacks(timerTick); ui.removeCallbacks(thinkTick)
-        statusTimer.visibility = View.GONE; cancelBtn.visibility = View.GONE; chatBtn.visibility = View.GONE
+        statusTimer.visibility = View.GONE; cancelBtn.visibility = View.GONE; chatBtn.visibility = View.GONE; muteBtn.visibility = View.GONE
         if (renderedPhase == "VISION" && phase != "VISION" && !visionCapturing) closeVisionCamera()   // leaving vision → release the camera (unless a shot is mid-flight)
         center.removeAllViews(); actions.removeAllViews(); detach(mascot); detach(glow)
-        if (phase != "SPEAKING" && phase != "READ") volSlider.visibility = View.GONE   // only on the answer screen
+        if (phase != "SPEAKING" && phase != "READ") { volShown = false; detach(volWrap); root.removeCallbacks(hideVol); answerRowRef = null }   // answer-only
         when (phase) {
             "VISION" -> renderVision(body)
             "LISTENING" -> renderListening(body)
@@ -278,6 +303,7 @@ class PttActivity : Activity() {
         // Elapsed counter + a cancel X, aligned together in the top-right of the status row.
         statusTimer.setTextColor(C(R.color.oc_accent_light)); statusTimer.visibility = View.VISIBLE
         cancelBtn.visibility = View.VISIBLE; chatBtn.visibility = View.VISIBLE; ui.post(thinkTick)
+        muteBtn.visibility = View.VISIBLE; updateMuteBtnIcon()
         // Mirror the listening screen: full-brightness mascot + breathing glow. Only the modal
         // differs (dots instead of the waveform). The whole area below is given to the inquiry.
         val block = orbBlock(146, 178, glowCol(R.color.oc_accent, 0.30f), 1f, 1f)
@@ -298,6 +324,7 @@ class PttActivity : Activity() {
 
     /** Merged Speaking + Response: one scrollable document. */
     private fun renderAnswer(speaking: Boolean, answer: String, recap: String) {
+        lastAnsSpeaking = speaking; lastAnsText = answer; lastAnsRecap = recap   // remembered so toggleVol can re-render
         root.background = Ui.bgGradient(C(R.color.oc_bg_grad_top), C(R.color.oc_bg_grad_bottom))
         statusRow.visibility = View.GONE
         val doc = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
@@ -313,8 +340,8 @@ class PttActivity : Activity() {
         header.addView(ring, LinearLayout.LayoutParams(dp(34f), dp(34f)).apply { rightMargin = dp(11f) })
         header.addView(label(if (speaking) "speaking" else "response", C(R.color.oc_text_secondary)),
             LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        // Top-right: volume slider toggle + open the continuous chat page (hand-off).
-        header.addView(iconBtn(R.drawable.ic_volume, C(R.color.oc_accent_light)) { toggleVol() },
+        // Top-right: volume slider toggle (sliders icon, distinct from the playback speaker below) + chat hand-off.
+        header.addView(iconBtn(R.drawable.ic_tune, C(R.color.oc_accent_light)) { toggleVol() },
             LinearLayout.LayoutParams(dp(44f), dp(36f)).apply { rightMargin = dp(8f) })
         header.addView(iconBtn(R.drawable.ic_chat, C(R.color.oc_accent_light)) {
             startActivity(Intent(this, ConversationActivity::class.java)
@@ -349,13 +376,27 @@ class PttActivity : Activity() {
             android.text.util.Linkify.addLinks(this, android.text.util.Linkify.WEB_URLS)   // make URLs tappable
             movementMethod = android.text.method.LinkMovementMethod.getInstance()
         }
-        doc.addView(ScrollView(this).apply { addView(answerView); isVerticalScrollBarEnabled = true; answerScroll = this },
-            LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+        val answerScrollView = ScrollView(this).apply { addView(answerView); isVerticalScrollBarEnabled = true; answerScroll = this }
+        // Answer (weighted) with the vertical volume column on its right when toggled on.
+        val answerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(answerScrollView, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
+            if (volShown) {
+                volSlider.progress = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
+                detach(volWrap)
+                addView(volWrap, LinearLayout.LayoutParams(dp(50f), MATCH_PARENT).apply { leftMargin = dp(6f) })
+            }
+        }
+        answerRowRef = answerRow
+        doc.addView(answerRow, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         center.addView(doc, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
 
         // Compact action row (smaller pill) so more of the answer stays on screen.
         actions.addView(iconBtn(R.drawable.ic_volume, C(R.color.oc_accent_light)) { send(PttService.ACTION_SPEAK) },
             LinearLayout.LayoutParams(dp(50f), dp(46f)))
+        actions.addView(gap())
+        actions.addView(iconBtn(R.drawable.ic_replay, C(R.color.oc_accent_light)) { send(PttService.ACTION_RETRY) },
+            LinearLayout.LayoutParams(dp(50f), dp(46f)))   // re-ask the same question
         actions.addView(gap())
         if (speaking)
             actions.addView(btn("Stop speaking", C(R.color.oc_accent), C(R.color.oc_on_accent)) { send(PttService.ACTION_MUTE) }
@@ -669,6 +710,11 @@ class PttActivity : Activity() {
         isClickable = true; setOnClickListener { onClick() }
     }
 
+    private fun updateMuteBtnIcon() {
+        muteBtnIcon.setImageResource(if (cfg.speakAloud) R.drawable.ic_volume else R.drawable.ic_volume_off)
+        muteBtnIcon.setColorFilter(C(if (cfg.speakAloud) R.color.oc_accent_light else R.color.oc_text_tertiary))
+    }
+
     private fun iconView(res: Int, tint: Int) = ImageView(this).apply { setImageResource(res); setColorFilter(tint) }
     private fun rule() = View(this).apply { setBackgroundColor(C(R.color.oc_divider)); layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, 1) }
     private fun spacer(h: Int) = View(this).apply { layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, dp(h.toFloat())) }
@@ -691,12 +737,18 @@ class PttActivity : Activity() {
     private fun glowCol(res: Int, a: Float) = Ui.colorWithAlpha(C(res), a)
     private fun send(action: String) = startService(Intent(this, PttService::class.java).setAction(action))
 
-    /** Toggle the media-volume slider (the R1 wheel scrolls in-app, so this is the manual control). */
+    /** Toggle the vertical volume column beside the answer — live (no re-render), so scroll is preserved. */
     private fun toggleVol() {
-        if (volSlider.visibility == View.GONE) {
+        val row = answerRowRef ?: return
+        if (!volShown) {
+            volShown = true
             volSlider.progress = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
-            volSlider.visibility = View.VISIBLE
-        } else volSlider.visibility = View.GONE
+            detach(volWrap)
+            row.addView(volWrap, LinearLayout.LayoutParams(dp(50f), MATCH_PARENT).apply { leftMargin = dp(6f) })
+            root.removeCallbacks(hideVol); root.postDelayed(hideVol, 2000)   // auto-hide when idle
+        } else {
+            volShown = false; detach(volWrap); root.removeCallbacks(hideVol)
+        }
     }
 
     /**
@@ -710,8 +762,18 @@ class PttActivity : Activity() {
         if (sc != null && sc.isShown &&
             (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP || event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)) {
             if (event.action == KeyEvent.ACTION_DOWN) {
+                val up = event.keyCode == KeyEvent.KEYCODE_VOLUME_UP
+                if (volShown) {
+                    // Wheel drives the volume column — normal direction (up = louder), ignore natural scrolling.
+                    val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                    val next = (audio.getStreamVolume(AudioManager.STREAM_MUSIC) + if (up) 1 else -1).coerceIn(0, max)
+                    audio.setStreamVolume(AudioManager.STREAM_MUSIC, next, 0); volSlider.progress = next
+                    root.removeCallbacks(hideVol); root.postDelayed(hideVol, 2000)   // keep it up while adjusting
+                    return true
+                }
                 val d = dp(96f)
-                sc.smoothScrollBy(0, if (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP) -d else d)
+                val delta = (if (up) -d else d).let { if (cfg.naturalScroll) -it else it }
+                sc.smoothScrollBy(0, delta)
             }
             return true
         }

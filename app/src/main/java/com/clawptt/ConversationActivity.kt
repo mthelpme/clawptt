@@ -54,6 +54,9 @@ class ConversationActivity : AppCompatActivity() {
     private lateinit var muteIcon: ImageView
     private lateinit var audio: AudioManager
     private lateinit var volSlider: SeekBar
+    private lateinit var volWrap: View            // the vertical volume column (shown/hidden by the ic_tune button)
+    private val hideVol = Runnable { hideVolumeColumn() }   // auto-hide after a few idle seconds
+    private lateinit var jumpBtn: View            // "jump to latest" FAB, shown when scrolled up
     private var imageChip: LinearLayout? = null       // "Photo in context" chip (vision follow-ups)
     private var imageChipThumb: ImageView? = null
     private var currentPhase = ""
@@ -120,19 +123,26 @@ class ConversationActivity : AppCompatActivity() {
         header.addView(brand, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         header.addView(iconPillBtn(R.drawable.ic_threads) { pickConversations() },
             LinearLayout.LayoutParams(dp(40f), dp(34f)).apply { rightMargin = dp(8f) })
-        header.addView(volumeIconBtn { toggleVolume() },
-            LinearLayout.LayoutParams(dp(40f), dp(34f)))   // New chat lives in the ☰ switcher now
+        // Speak-aloud (mute) toggle — moved here from beside the message box; volume moved down by Send.
+        muteIcon = ImageView(this)
+        header.addView(FrameLayout(this).apply {
+            background = Ui.pillStroke(this@ConversationActivity, C(R.color.oc_stroke))
+            addView(muteIcon, FrameLayout.LayoutParams(dp(20f), dp(20f), Gravity.CENTER))
+            isClickable = true; setOnClickListener { toggleMute() }
+        }, LinearLayout.LayoutParams(dp(40f), dp(34f)))
         root.addView(header)
 
-        // ---- volume slider (toggled by the header speaker button) ----
+        // ---- volume slider: VERTICAL, floats on the right of the message area; the wheel drives it ----
         audio = getSystemService(AudioManager::class.java)
-        volSlider = SeekBar(this).apply {
+        // Build the SeekBar with the classic platform theme (same as the response panel, which runs under
+        // Theme.Translucent) so it renders the identical thick pill track — Material3's default SeekBar here
+        // is a thin sleek line, which made the two screens look different.
+        volSlider = SeekBar(android.view.ContextThemeWrapper(this, android.R.style.Theme)).apply {
             max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
             progress = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
             val tint = ColorStateList.valueOf(C(R.color.oc_accent))
             progressTintList = tint; thumbTintList = tint
-            setPadding(dp(22f), dp(2f), dp(22f), dp(10f))
-            visibility = View.GONE
+            rotation = 270f   // vertical: bottom = min, top = max (wheel-up increases)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar, p: Int, fromUser: Boolean) {
                     if (fromUser) audio.setStreamVolume(AudioManager.STREAM_MUSIC, p, 0)
@@ -141,14 +151,37 @@ class ConversationActivity : AppCompatActivity() {
                 override fun onStopTrackingTouch(sb: SeekBar) {}
             })
         }
-        root.addView(volSlider, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        // Rotated SeekBar's pre-rotation width becomes its on-screen height; center it in a slim column.
+        volWrap = FrameLayout(this).apply {
+            clipChildren = false; clipToPadding = false; visibility = View.GONE
+            background = Ui.card(this@ConversationActivity, C(R.color.oc_surface), 22f)
+            addView(volSlider, FrameLayout.LayoutParams(dp(190f), WRAP_CONTENT, Gravity.CENTER))
+        }
 
         // ---- message list ----
         list = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setPadding(dp(16f), dp(6f), dp(16f), dp(14f))
         }
-        scroll = ScrollView(this).apply { addView(list); isVerticalScrollBarEnabled = true }
-        root.addView(scroll, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+        scroll = ScrollView(this).apply {
+            addView(list); isVerticalScrollBarEnabled = true
+            setOnScrollChangeListener { _, _, _, _, _ -> updateJumpBtn() }
+        }
+        // "Jump to latest" FAB, overlaid bottom-right, shown only when scrolled up.
+        jumpBtn = TextView(this).apply {
+            text = "↓"; gravity = Gravity.CENTER; typeface = Ui.figtreeBold(this@ConversationActivity)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f); setTextColor(C(R.color.oc_on_accent))
+            background = Ui.pill(C(R.color.oc_accent)); visibility = View.GONE; isClickable = true
+            setOnClickListener { scrollToBottom(); visibility = View.GONE }
+        }
+        // The volume column FLOATS over the list's right edge as a compact, vertically-centered pill —
+        // showing it doesn't resize/reflow the scroll, so the thread stays put (a sibling column shrinks
+        // the list, which reflowed + jumped the scroll). Same thick-pill look as the response screen.
+        val contentFrame = FrameLayout(this).apply {
+            addView(scroll, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addView(volWrap, FrameLayout.LayoutParams(dp(50f), dp(230f), Gravity.END or Gravity.CENTER_VERTICAL).apply { rightMargin = dp(8f) })
+            addView(jumpBtn, FrameLayout.LayoutParams(dp(40f), dp(40f), Gravity.BOTTOM or Gravity.END).apply { setMargins(0, 0, dp(14f), dp(14f)) })
+        }
+        root.addView(contentFrame, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
 
         // ---- bottom status strip ----
         statusDot = View(this)
@@ -198,13 +231,7 @@ class ConversationActivity : AppCompatActivity() {
             gravity = Gravity.START; leftMargin = dp(14f); rightMargin = dp(14f); bottomMargin = dp(4f)
         })
 
-        // ---- bottom input bar: mute toggle · text field · send ----
-        muteIcon = ImageView(this)
-        val muteBtn = FrameLayout(this).apply {
-            background = Ui.pillStroke(this@ConversationActivity, C(R.color.oc_stroke))
-            addView(muteIcon, FrameLayout.LayoutParams(dp(20f), dp(20f), Gravity.CENTER))
-            isClickable = true; setOnClickListener { toggleMute() }
-        }
+        // ---- bottom input bar: text field · send · volume (mute toggle now lives in the header) ----
         input = EditText(this).apply {
             background = Ui.card(this@ConversationActivity, C(R.color.oc_surface), 18f)
             setPadding(dp(15f), dp(9f), dp(15f), dp(9f))
@@ -231,9 +258,10 @@ class ConversationActivity : AppCompatActivity() {
         val inputBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.BOTTOM
             setPadding(dp(14f), dp(6f), dp(14f), dp(12f))
-            addView(muteBtn, LinearLayout.LayoutParams(dp(42f), dp(40f)).apply { rightMargin = dp(8f) })
             addView(input, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             addView(sendBtn, LinearLayout.LayoutParams(WRAP_CONTENT, dp(40f)).apply { leftMargin = dp(8f) })
+            addView(iconPillBtn(R.drawable.ic_tune) { toggleVolume() },   // volume control, right of Send
+                LinearLayout.LayoutParams(dp(42f), dp(40f)).apply { leftMargin = dp(8f) })
         }
         root.addView(inputBar)
         updateMuteIcon()
@@ -245,12 +273,32 @@ class ConversationActivity : AppCompatActivity() {
 
     private fun openSettings() = startActivity(Intent(this, MainActivity::class.java))
 
+    /** Show the jump-to-latest FAB only when there's content below the fold. */
+    private fun updateJumpBtn() {
+        if (::jumpBtn.isInitialized) jumpBtn.visibility = if (scroll.canScrollVertically(1)) View.VISIBLE else View.GONE
+    }
+
+    /** A centered, dim time label inserted between messages that are >15 min apart. */
+    private fun timeDivider(ts: Long): View {
+        val fmt = if (android.text.format.DateUtils.isToday(ts)) "h:mm a" else "EEE, MMM d · h:mm a"
+        val s = java.text.SimpleDateFormat(fmt, java.util.Locale.getDefault()).format(java.util.Date(ts))
+        return TextView(this).apply {
+            text = s; gravity = Gravity.CENTER; typeface = Ui.figtree(this@ConversationActivity)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f); setTextColor(C(R.color.oc_text_secondary))
+            setPadding(0, dp(14f), 0, dp(4f))
+            layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
+        }
+    }
+
     // ---- seeding from the persisted thread ----
     private fun seed() {
         list.removeAllViews()
         val msgs = Conversation.all(this, cfg.sessionKey)
         seededCount = msgs.size
+        var prevTs = 0L
         for (m in msgs) {
+            if (m.time > 0 && (prevTs == 0L || m.time - prevTs > 15 * 60 * 1000L)) list.addView(timeDivider(m.time))
+            prevTs = m.time
             if (m.role == Conversation.ASSISTANT) {
                 val card = newAssistantCard()
                 m.image?.let { assistantImageView(it) }?.let { card.addView(it) }   // inbound image (Phase 2b)
@@ -380,6 +428,22 @@ class ConversationActivity : AppCompatActivity() {
         pendingCard = null; pendingText = null
     }
 
+    /** Long-press your question → resend it (or edit a mis-transcribed one first). Reuses the text path. */
+    private fun editAndResend(text: String) {
+        Dialogs.menu(this, null, listOf(
+            Dialogs.Item("Edit & resend") {
+                Dialogs.input(this, "Edit & resend", text, password = false) { t ->
+                    if (t.isNotBlank()) startService(Intent(this, PttService::class.java)
+                        .setAction(PttService.ACTION_SEND_TEXT).putExtra("text", t.trim()))
+                }
+            },
+            Dialogs.Item("Resend") {
+                startService(Intent(this, PttService::class.java)
+                    .setAction(PttService.ACTION_SEND_TEXT).putExtra("text", text))
+            },
+        ), closeLabel = null)
+    }
+
     /** Remove the empty-state hint before the first turn. */
     private fun clearPlaceholderIfAny() {
         hintView?.let { list.removeView(it); hintView = null }
@@ -393,6 +457,7 @@ class ConversationActivity : AppCompatActivity() {
             setLineSpacing(0f, 1.35f); maxWidth = bubbleMaxWidth
             background = Ui.card(this@ConversationActivity, C(R.color.oc_sage_dark), 14f)
             setPadding(dp(14f), dp(11f), dp(14f), dp(11f))
+            isLongClickable = true; setOnLongClickListener { editAndResend(text); true }   // fix a mis-heard question
         }
         val lp = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
             gravity = Gravity.END; topMargin = dp(8f); bottomMargin = dp(2f); leftMargin = dp(40f)
@@ -503,10 +568,11 @@ class ConversationActivity : AppCompatActivity() {
                 cm.setPrimaryClip(android.content.ClipData.newPlainText("openclaw", text))
                 Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show()
             },
-            Dialogs.Item("Play again") {
+            Dialogs.Item("Play") {
                 startService(Intent(this, PttService::class.java)
                     .setAction(PttService.ACTION_SPEAK_TEXT).putExtra("text", text))
             },
+            Dialogs.Item("Retry") { send(PttService.ACTION_RETRY) },   // re-ask the last question
         ), closeLabel = null)
     }
 
@@ -550,8 +616,18 @@ class ConversationActivity : AppCompatActivity() {
         when (event.keyCode) {
             KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN -> {
                 if (event.action == KeyEvent.ACTION_DOWN) {
-                    val d = dp(96f)
-                    scroll.smoothScrollBy(0, if (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP) -d else d)
+                    val up = event.keyCode == KeyEvent.KEYCODE_VOLUME_UP
+                    if (volWrap.visibility == View.VISIBLE) {
+                        // Wheel drives the volume slider — always normal direction (up = louder).
+                        val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                        val next = (audio.getStreamVolume(AudioManager.STREAM_MUSIC) + if (up) 1 else -1).coerceIn(0, max)
+                        audio.setStreamVolume(AudioManager.STREAM_MUSIC, next, 0); volSlider.progress = next
+                        volWrap.removeCallbacks(hideVol); volWrap.postDelayed(hideVol, 2000)   // keep it up while adjusting
+                    } else {
+                        // Wheel scrolls the page — honor the natural-scrolling setting.
+                        val d = dp(96f)
+                        scroll.smoothScrollBy(0, (if (up) -d else d).let { if (cfg.naturalScroll) -it else it })
+                    }
                 }
                 return true
             }
@@ -587,9 +663,25 @@ class ConversationActivity : AppCompatActivity() {
         Conversation.list(this).forEach { c ->
             val active = c.key == cfg.sessionKey
             items.add(Dialogs.Item((if (active) "•  " else "     ") + c.title, marked = active,
-                onLong = { confirmDeleteConversation(c) }) { switchTo(c.key) })
+                onLong = { conversationActions(c) }) { switchTo(c.key) })
         }
         Dialogs.menu(this, "Conversations", items, closeLabel = "Close")
+    }
+
+    /** Long-press a thread → rename or delete it. */
+    private fun conversationActions(c: Conversation.Conv) {
+        Dialogs.menu(this, c.title, listOf(
+            Dialogs.Item("Rename") { renameConversation(c) },
+            Dialogs.Item("Delete") { confirmDeleteConversation(c) },
+        ))
+    }
+
+    private fun renameConversation(c: Conversation.Conv) {
+        Dialogs.input(this, "Rename conversation", c.title, password = false) { name ->
+            val t = name.trim()
+            if (t.isNotEmpty()) { Conversation.rename(this, c.key, t); Toast.makeText(this, "Renamed", Toast.LENGTH_SHORT).show() }
+            pickConversations()   // reopen the list so the new title shows
+        }
     }
 
     private fun confirmDeleteConversation(c: Conversation.Conv) {
@@ -610,14 +702,19 @@ class ConversationActivity : AppCompatActivity() {
         isClickable = true; setOnClickListener { onClick() }
     }
 
-    private fun volumeIconBtn(onClick: () -> Unit) = iconPillBtn(R.drawable.ic_volume, onClick)
 
     /** Toggle the media-volume slider (the R1 wheel scrolls in-app, so this is the manual control). */
     private fun toggleVolume() {
-        if (volSlider.visibility == View.GONE) {
+        if (volWrap.visibility == View.GONE) {
             volSlider.progress = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
-            volSlider.visibility = View.VISIBLE
-        } else volSlider.visibility = View.GONE
+            volWrap.visibility = View.VISIBLE
+            volWrap.removeCallbacks(hideVol); volWrap.postDelayed(hideVol, 2000)   // auto-hide when idle
+        } else hideVolumeColumn()
+    }
+
+    // Overlay — showing/hiding it doesn't reflow the list, so the thread stays put; just flip visibility.
+    private fun hideVolumeColumn() {
+        volWrap.removeCallbacks(hideVol); volWrap.visibility = View.GONE
     }
 
     private fun send(action: String) = startService(Intent(this, PttService::class.java).setAction(action))

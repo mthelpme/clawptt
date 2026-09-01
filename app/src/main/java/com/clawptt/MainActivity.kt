@@ -9,6 +9,8 @@ import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.provider.Settings
 import android.text.InputType
 import android.util.TypedValue
@@ -21,6 +23,7 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.SeekBar
+import android.view.KeyEvent
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -37,6 +40,7 @@ import java.util.zip.ZipInputStream
 class MainActivity : AppCompatActivity() {
 
     private lateinit var cfg: Config
+    private lateinit var scroll: ScrollView   // settings list — the R1 wheel scrolls it
     private val C = { id: Int -> Ui.col(this, id) }
     private fun dp(v: Float) = Ui.dp(this, v)
     private val revealed = mutableSetOf<String>()
@@ -65,12 +69,37 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(26f), 0, dp(26f), dp(20f))
         }
-        root.addView(ScrollView(this).apply { addView(content) }, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+        scroll = ScrollView(this).apply { addView(content); isVerticalScrollBarEnabled = true }
+        root.addView(scroll, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         setContentView(root)
         render()
     }
 
     override fun onResume() { super.onResume(); render() }
+
+    private fun deviceHasVibrator(): Boolean {
+        val fw = runCatching {
+            val v = if (Build.VERSION.SDK_INT >= 31) getSystemService(VibratorManager::class.java)?.defaultVibrator
+            else @Suppress("DEPRECATION") getSystemService(Vibrator::class.java)
+            v?.hasVibrator() == true
+        }.getOrDefault(false)
+        return fw || Haptics.available()   // R1: framework vibrator absent, but the root sysfs node works
+    }
+
+    /** The R1 wheel (remapped to VOLUME_UP/DOWN) scrolls the settings list, honoring natural scrolling. */
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        when (event.keyCode) {
+            KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN -> {
+                if (event.action == KeyEvent.ACTION_DOWN) {
+                    val up = event.keyCode == KeyEvent.KEYCODE_VOLUME_UP
+                    val d = dp(96f)
+                    scroll.smoothScrollBy(0, (if (up) -d else d).let { if (cfg.naturalScroll) -it else it })
+                }
+                return true
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
 
     // ---------- header / footer ----------
     private fun header(): View {
@@ -140,6 +169,11 @@ class MainActivity : AppCompatActivity() {
         content.addView(sttPicker())
         content.addView(hint(sttDesc()))
         sttFields()
+        content.addView(gap(10))
+        content.addView(valueRow("Transcription language", cfg.sttLanguage.ifBlank { "Auto-detect" }, mono = true) {
+            edit("Language code (e.g. en, es) — blank to auto-detect", cfg.sttLanguage, false) { cfg.sttLanguage = it.trim(); render() }
+        })
+        content.addView(hint("Pin the Whisper language so a silent pause can't flip the transcript (blank = auto-detect)."))
 
         sectionHeader("Text to speech")
         content.addView(ttsPicker())
@@ -155,6 +189,15 @@ class MainActivity : AppCompatActivity() {
         content.addView(gap(10))
         content.addView(toggleRow("Show over lock screen", "Panel wakes the display", cfg.showOverLock) { cfg.showOverLock = it })
         content.addView(gap(10))
+        content.addView(toggleRow("Natural scrolling", "Reverse the wheel — move it up to scroll the page down (Apple-style)", cfg.naturalScroll) { cfg.naturalScroll = it })
+        content.addView(gap(10))
+        content.addView(sliderRow("Hold to talk", "How long to hold the side button before it starts listening",
+            250f, 1200f, 50f, cfg.holdThresholdMs.toFloat(), { "${it.toInt()} ms" }) { cfg.holdThresholdMs = it.toInt() })
+        content.addView(gap(10))
+        if (deviceHasVibrator()) {   // the R1 has no motor — hide the dead toggle there
+            content.addView(toggleRow("Haptic feedback", "Buzz when a hold registers and when a photo snaps", cfg.haptics) { cfg.haptics = it })
+            content.addView(gap(10))
+        }
         content.addView(toggleRow("Speak replies aloud", "Off shows text only", cfg.speakAloud) { cfg.speakAloud = it })
         content.addView(gap(10))
         content.addView(toggleRow("Reply notifications", "Ping when the agent finishes if you've navigated away", cfg.notifyReplies) { cfg.notifyReplies = it })
@@ -190,6 +233,13 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }, LinearLayout.LayoutParams(MATCH_PARENT, dp(48f)))
+
+        sectionHeader("Gestures")
+        content.addView(hint(
+            "•  Hold the side button — talk (release to send)\n" +
+            "•  Tap, then press-and-hold — vision (snap a photo + ask about it)\n" +
+            "•  Triple-click — lock the screen\n" +
+            "•  Scroll wheel — scroll the page; controls the volume slider while it's open"))
 
         content.addView(buildLine())
     }

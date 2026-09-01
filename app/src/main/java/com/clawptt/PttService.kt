@@ -13,6 +13,9 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import java.util.concurrent.Executors
 
 /**
@@ -41,17 +44,17 @@ class PttService : Service() {
         const val ACTION_DETACH = "com.clawptt.DETACH"
         const val ACTION_RESET = "com.clawptt.RESET"     // New chat: next hold is a fresh one-off panel
         const val ACTION_SEND_TEXT = "com.clawptt.SEND_TEXT"  // typed message from the chat page
+        const val ACTION_RETRY = "com.clawptt.RETRY"          // re-ask the last question (re-attaches the active photo)
         const val ACTION_VISION_IMAGE = "com.clawptt.VISION_IMAGE"       // panel → service: captured photo path
         const val ACTION_VISION_NO_CAMERA = "com.clawptt.VISION_NO_CAMERA" // panel → service: camera unavailable
         private const val CHANNEL = "clawptt"
         private const val CHANNEL_REPLY = "clawptt_replies"
         private const val NOTIF_ID = 42
         private const val NOTIF_REPLY_ID = 43
-        // Tap-vs-hold cutoff. Must sit ABOVE a natural single click: measured triple-clicks show
-        // individual presses of ~280-500ms. Nothing is shown or recorded before this point — the panel
-        // AND the mic both engage only when the hold commits (see startTurn) — so any sub-cutoff press
-        // pops no panel and flashes no recording indicator. 450ms is a quick, snappy deliberate hold.
-        private const val HOLD_THRESHOLD_MS = 450L
+        // Tap-vs-hold cutoff is user-tunable (Config.holdThresholdMs, default 450ms). It must sit ABOVE a
+        // natural single click (measured triple-click presses run ~280-500ms). Nothing shows or records
+        // before it — the panel and mic engage only at commit (see startTurn), so a sub-cutoff press pops
+        // no panel and flashes no recording indicator.
         private const val MULTI_CLICK_WINDOW_MS = 450L // max gap between quick taps in a multi-click gesture
         private const val READ_TIMEOUT_MS = 30000L    // how long the reply stays up to read
     }
@@ -98,6 +101,33 @@ class PttService : Service() {
     private val worker = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
 
+    private val vibrator by lazy {
+        if (Build.VERSION.SDK_INT >= 31) getSystemService(VibratorManager::class.java)?.defaultVibrator
+        else @Suppress("DEPRECATION") getSystemService(Vibrator::class.java)
+    }
+    // The R1's ROM doesn't register a framework vibrator, so use the framework API when it actually works
+    // (a real device like the Pixel port) and fall back to the root sysfs node ([Haptics]) on the R1.
+    private val fwHasVibrator by lazy { runCatching { vibrator?.hasVibrator() == true }.getOrDefault(false) }
+    // Prefer the root sysfs vibrator: on the R1 the framework advertises a vibrator (hasVibrator()==true)
+    // but has no registered controller, so vibrate() no-ops. The sysfs node is the one that actually moves
+    // the motor. Fall back to the framework API only when the sysfs node isn't there (e.g. the Pixel port).
+    /** A confirmation tick (hold committed). */
+    private fun hapticTick() {
+        if (!cfg.haptics) return
+        Thread {
+            if (Haptics.available()) Haptics.buzz(60)
+            else if (fwHasVibrator) runCatching { vibrator?.vibrate(VibrationEffect.createOneShot(30, VibrationEffect.DEFAULT_AMPLITUDE)) }
+        }.start()
+    }
+    /** A two-pulse "shutter" (vision photo captured). */
+    private fun hapticSnap() {
+        if (!cfg.haptics) return
+        Thread {
+            if (Haptics.available()) Haptics.doublePulse()
+            else if (fwHasVibrator) runCatching { vibrator?.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 30, 60, 40), -1)) }
+        }.start()
+    }
+
     private val usingRecognizer get() = cfg.sttMode == Config.SttMode.SPEECH_RECOGNIZER
 
     override fun onCreate() {
@@ -134,11 +164,22 @@ class PttService : Service() {
             ACTION_DETACH -> attached = false
             ACTION_RESET -> turnsThisSession = 0   // a new chat mints a new session key, which has no active image
             ACTION_SEND_TEXT -> onTextMessage(intent.getStringExtra("text"))
+            ACTION_RETRY -> retryLast()
             ACTION_VISION_IMAGE -> onVisionImage(intent.getStringExtra("path"), intent.getIntExtra("turn", -1))
             ACTION_VISION_NO_CAMERA -> onVisionNoCamera()
             ACTION_STOP -> { done(); stopForeground(STOP_FOREGROUND_REMOVE); stopSelf() }
         }
         return START_STICKY
+    }
+
+    /** Re-ask the last question (bad reply / flaky turn). Re-attaches the active photo if there is one. */
+    private fun retryLast() {
+        val t = lastTranscript
+        if (t.isBlank()) { flash("Nothing to retry"); return }
+        if (state != State.IDLE && state != State.SPEAKING) { flash("…finish the current reply first"); return }
+        gateway.cancel(); tts.stop()
+        turnId++
+        handleTranscript(t, turnId)
     }
 
     /** A typed message from the chat page: skip STT and run it as a turn. */
@@ -171,6 +212,7 @@ class PttService : Service() {
         Thread { runCatching { Motor.set(Motor.STOW) } }.start()
         if (turn != turnId) return               // stale/canceled turn — drop it
         visionImagePath = path
+        if (path != null) hapticSnap()           // "shutter" — the photo landed
         visionLatch?.countDown()
         // Camera is closed by the panel before it sends us this — safe to transition now.
         main.post { if (turn == turnId && state == State.LISTENING) ui(State.THINKING, "THINKING", "⏳  Thinking…", "") }
@@ -219,8 +261,8 @@ class PttService : Service() {
         snapPhase = lastPhase; snapBody = lastBody; snapRecap = lastTranscript   // to restore if it's only a tap
         // Nothing engages here — neither the mic nor the panel is touched, so a quick or medium press
         // pops up nothing and lights no recording indicator. startTurn opens the mic and shows the
-        // panel together, only once the press has lasted HOLD_THRESHOLD_MS (a confirmed hold).
-        main.postDelayed(startTurnRunnable, HOLD_THRESHOLD_MS)
+        // panel together, only once the press has lasted the hold threshold (a confirmed hold).
+        main.postDelayed(startTurnRunnable, cfg.holdThresholdMs.toLong())
     }
 
     /**
@@ -279,6 +321,7 @@ class PttService : Service() {
             flash("⚠️  Set gateway URL + token in ClawPTT"); return
         }
         visionTurn = false; visionImagePath = null
+        hapticTick()   // confirm the hold registered
         openMic()   // hold confirmed → open the mic now (nothing was captured before this point)
         turnId++                          // begin a new turn; orphans any prior in-flight worker
         main.removeCallbacks(dismissRunnable)
@@ -292,6 +335,7 @@ class PttService : Service() {
     private fun startVisionTurn() {
         if (!cfg.isConfigured) { flash("⚠️  Set gateway URL + token in ClawPTT"); return }
         visionTurn = true; visionImagePath = null; visionLatch = null; micOpened = false
+        hapticTick()   // confirm the vision hold registered
         Thread { runCatching { Motor.set(Motor.REAR) } }.start()   // rotate lens to the scene; settle overlaps the hold
         openMic()
         turnId++
