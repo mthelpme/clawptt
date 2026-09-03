@@ -100,10 +100,10 @@ object GatewayApi {
             http.newCall(req).execute().use { resp ->
                 val text = resp.body?.string().orEmpty()
                 // 401/403/404/429 and any other non-2xx all mean "can't use this here" for the UI.
-                if (!resp.isSuccessful) { Log.w(TAG, "$tool HTTP ${resp.code}: ${text.take(200)}"); return@use null }
+                if (!resp.isSuccessful) { Log.w(TAG, "$tool HTTP ${resp.code}: ${text.take(600)}"); return@use null }
                 val obj = JSONObject(text)
-                if (!obj.optBoolean("ok", true)) { Log.w(TAG, "$tool ok=false: ${text.take(200)}"); return@use null }
-                obj.opt("result") ?: obj   // tolerate a gateway that returns the payload unwrapped
+                if (!obj.optBoolean("ok", true)) { Log.w(TAG, "$tool ok=false: ${text.take(600)}"); return@use null }
+                unwrapToolResult(obj.opt("result") ?: obj)   // tolerate a gateway that returns the payload unwrapped
             }
         }.getOrElse { Log.w(TAG, "$tool failed: ${it.message}"); null }
     }
@@ -117,7 +117,7 @@ object GatewayApi {
         val arr = when (result) {
             is JSONArray -> result
             is JSONObject -> result.optJSONArray("sessions") ?: result.optJSONArray("items")
-                ?: throw IllegalStateException("no sessions array in ${result.toString().take(200)}")
+                ?: throw IllegalStateException("no sessions array in ${result.toString().take(600)}")
             else -> throw IllegalStateException("unexpected result type ${result::class.java.simpleName}")
         }
         val out = ArrayList<Session>()
@@ -139,7 +139,7 @@ object GatewayApi {
         val arr = when (result) {
             is JSONArray -> result
             is JSONObject -> result.optJSONArray("messages") ?: result.optJSONArray("history")
-                ?: throw IllegalStateException("no messages array in ${result.toString().take(200)}")
+                ?: throw IllegalStateException("no messages array in ${result.toString().take(600)}")
             else -> throw IllegalStateException("unexpected result type ${result::class.java.simpleName}")
         }
         val out = ArrayList<HistMsg>()
@@ -160,6 +160,26 @@ object GatewayApi {
      * (OpenAI-style `{type:"text", text}` and OpenResponses-style `{type:"output_text", text}` both
      * carry `text`). Anything else → "".
      */
+    /**
+     * The gateway returns tool output as MCP-style content blocks — `{"content":[{"type":"text",
+     * "text":"<the JSON, as a string>"}]}` — rather than the bare JSON (seen live: sessions_list came
+     * back as `{"content":[{"type":"text","text":"{\n  \"count\": 63,\n  \"sessions\": [...]}"}]}`).
+     * Concatenate the text blocks and parse them as JSON when they look like it; anything else passes
+     * through unchanged so the defensive parsers still get a shot.
+     */
+    private fun unwrapToolResult(result: Any): Any {
+        val blocks = (result as? JSONObject)?.optJSONArray("content") ?: return result
+        val sb = StringBuilder()
+        for (i in 0 until blocks.length()) blocks.optJSONObject(i)?.takeIf { it.optString("type", "text") == "text" }
+            ?.let { sb.append(it.optString("text")) }
+        val text = sb.toString().trim()
+        return when {
+            text.startsWith("{") -> runCatching { JSONObject(text) }.getOrDefault(result)
+            text.startsWith("[") -> runCatching { JSONArray(text) }.getOrDefault(result)
+            else -> result
+        }
+    }
+
     private fun contentText(content: Any?): String = when (content) {
         is String -> content
         is JSONArray -> buildString {
