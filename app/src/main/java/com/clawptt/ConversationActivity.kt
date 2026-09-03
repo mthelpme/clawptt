@@ -55,6 +55,8 @@ class ConversationActivity : AppCompatActivity() {
         private const val TAG = "ClawPTT"
         /** Messages further apart than this get a centered time label between them (seed + live). */
         private const val DIVIDER_GAP_MS = 15 * 60 * 1000L
+        /** Re-probe GET /health this often while the page is resumed. */
+        private const val HEALTH_PERIOD_MS = 60_000L
 
         /**
          * Chat thumbnails keyed by "path@mtime". Lives in the companion so it survives reseeds (thread
@@ -81,6 +83,8 @@ class ConversationActivity : AppCompatActivity() {
     private lateinit var stopBtn: TextView
     private lateinit var input: EditText
     private lateinit var muteIcon: ImageView
+    private lateinit var healthDot: View          // gateway reachability (GET /health), next to the wordmark
+    private val healthTick = object : Runnable { override fun run() { probeHealth(); healthDot.postDelayed(this, HEALTH_PERIOD_MS) } }
     private lateinit var audio: AudioManager
     private lateinit var volSlider: SeekBar
     private lateinit var volWrap: View            // the vertical volume column (shown/hidden by the ic_tune button)
@@ -163,6 +167,12 @@ class ConversationActivity : AppCompatActivity() {
                 text = "openclaw"; typeface = Ui.figtreeBold(this@ConversationActivity)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f); setTextColor(C(R.color.oc_accent_pale))
             })
+            // Connectivity dot: grey = unknown, accent = gateway healthy, deep = unreachable. Tap = re-probe.
+            healthDot = View(this@ConversationActivity).apply {
+                background = Ui.pill(C(R.color.oc_text_tertiary))
+                isClickable = true; setOnClickListener { probeHealth() }
+            }
+            addView(healthDot, LinearLayout.LayoutParams(dp(8f), dp(8f)).apply { leftMargin = dp(8f) })
         }
         header.addView(brand, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         header.addView(iconPillBtn(R.drawable.ic_threads) { pickConversations() },
@@ -326,6 +336,15 @@ class ConversationActivity : AppCompatActivity() {
     }
 
     private fun openSettings() = startActivity(Intent(this, MainActivity::class.java))
+
+    /** One GET /health round-trip → recolor [healthDot]. No base URL = nothing to probe (stays grey). */
+    private fun probeHealth() {
+        val url = cfg.baseUrl
+        if (url.isBlank()) { healthDot.background = Ui.pill(C(R.color.oc_text_tertiary)); return }
+        GatewayApi.health(url) { ok ->
+            if (!isDestroyed) healthDot.background = Ui.pill(C(if (ok) R.color.oc_accent else R.color.oc_accent_deep))
+        }
+    }
 
     /** Show the jump-to-latest FAB only when there's content below the fold. */
     private fun updateJumpBtn() {
@@ -750,7 +769,41 @@ class ConversationActivity : AppCompatActivity() {
             items.add(Dialogs.Item((if (active) "•  " else "     ") + c.title, marked = active,
                 onLong = { conversationActions(c) }) { switchTo(c.key) })
         }
+        if (cfg.gatewayThreads) items.add(Dialogs.Item("☁  On gateway…") { pickGatewayThreads() })
         Dialogs.menu(this, "Conversations", items, closeLabel = "Close")
+    }
+
+    /**
+     * Gateway-side threads (sessions_list over POST /tools/invoke) not already stored locally — those show
+     * in the main switcher. Tap = resume: point the session key at it and pull its history into the store.
+     */
+    private fun pickGatewayThreads() {
+        Toast.makeText(this, "Loading gateway threads…", Toast.LENGTH_SHORT).show()
+        GatewayApi.sessionsList(cfg) { sessions ->
+            if (isDestroyed) return@sessionsList
+            if (sessions == null) { Toast.makeText(this, "Gateway threads not available (tools/invoke)", Toast.LENGTH_SHORT).show(); return@sessionsList }
+            val local = Conversation.list(this).map { it.key }.toSet()
+            val remote = sessions.filter { it.key !in local }.sortedByDescending { it.updatedMs }
+            if (remote.isEmpty()) { Toast.makeText(this, "No other threads on the gateway", Toast.LENGTH_SHORT).show(); return@sessionsList }
+            val now = System.currentTimeMillis()
+            Dialogs.menu(this, "On gateway", remote.map { sn ->
+                val active = sn.key == cfg.sessionKey
+                val title = sn.title.ifBlank { "Untitled" }
+                val ago = if (sn.updatedMs > 0) DateUtils.getRelativeTimeSpanString(sn.updatedMs, now, DateUtils.MINUTE_IN_MILLIS) else "—"
+                Dialogs.Item((if (active) "•  " else "     ") + "$title  ·  $ago", marked = active) { resumeGatewayThread(sn.key, title) }
+            }, closeLabel = "Close")
+        }
+    }
+
+    /** Resume a gateway session: switch to its key now, then import its transcript (if readable) and reseed. */
+    private fun resumeGatewayThread(key: String, title: String) {
+        switchTo(key)   // continuity is immediate — the gateway holds the history even if we can't fetch it
+        GatewayApi.sessionsHistory(cfg, key) { hist ->
+            if (isDestroyed || cfg.sessionKey != key) return@sessionsHistory   // user moved on meanwhile
+            if (hist == null) { Toast.makeText(this, "Resumed (history not available)", Toast.LENGTH_SHORT).show(); return@sessionsHistory }
+            Conversation.importThread(this, key, title, hist.map { Triple(it.role, it.text, it.ts) })
+            seed()
+        }
     }
 
     /** Long-press a thread → rename or delete it. */
@@ -837,6 +890,7 @@ class ConversationActivity : AppCompatActivity() {
         // creation, so the only way to apply it to existing ones is to rebuild them.
         if (!turnActive && (Conversation.all(this, cfg.sessionKey).size != seededCount || cfg.chatTextScale != seededScale)) seed()
         refreshImageChip()   // a vision turn (via the panel) may have set/updated the active photo
+        healthDot.removeCallbacks(healthTick); healthDot.post(healthTick)   // probe now, then every minute while resumed
     }
 
     override fun onPause() {
@@ -844,6 +898,7 @@ class ConversationActivity : AppCompatActivity() {
         send(PttService.ACTION_DETACH)
         runCatching { unregisterReceiver(receiver) }
         statusLabel.removeCallbacks(thinkTick)   // stop the self-reposting ticker; a turn ending in MSG while away would leave it running forever
+        healthDot.removeCallbacks(healthTick)
     }
 
     override fun onDestroy() {

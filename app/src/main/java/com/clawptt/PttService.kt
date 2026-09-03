@@ -71,9 +71,16 @@ class PttService : Service() {
     // gen no longer matches turnId has been orphaned (canceled) and must not send/persist/speak.
     @Volatile private var turnId = 0
     @Volatile private var pendingGen = 0            // gen for an in-flight SpeechRecognizer result
+    // The last answer in two forms (see ReplyText): lastReply is what the TTS speaks (Play / replay /
+    // mute-then-read), lastShown is what the panel displays in READ. They differ only when the agent used
+    // a [[tts:text]] block or a MEDIA: line; for a plain reply they're the same string.
     @Volatile private var lastReply = ""
+    @Volatile private var lastShown = ""
     @Volatile private var lastTranscript = ""
     @Volatile private var streamAccum = ""
+    // True only while a gateway request is actually in flight (chatStream running). Gates the server-side
+    // "/stop": cancelling during LISTENING (no request yet) or muting a finished answer must not send one.
+    @Volatile private var streaming = false
     // Last live UI state, replayed to a page that attaches mid-turn (it misses the first broadcast).
     @Volatile private var lastPhase = ""
     @Volatile private var lastStatus = ""
@@ -175,7 +182,7 @@ class PttService : Service() {
         val t = lastTranscript
         if (t.isBlank()) { flash("Nothing to retry"); return }
         if (state != State.IDLE && state != State.SPEAKING) { flash("…finish the current reply first"); return }
-        gateway.cancel(); tts.stop()
+        gateway.cancel(); if (streaming) gateway.sendStop(); tts.stop()   // SPEAKING may still be mid-stream
         turnId++
         handleTranscript(t, turnId)
     }
@@ -408,29 +415,52 @@ class PttService : Service() {
                 val chunkTts = cfg.speakAloud && cfg.ttsMode == Config.TtsMode.SYSTEM && tts.isReady()
                 var announced = false
                 var lastDisplay = 0L
+                // Streaming-safety for chunked TTS: a delta may carry a partial `[[tts:…` tag or a MEDIA: line,
+                // and sentence-splitting can't know what a half-arrived tag means. So the moment the accumulated
+                // text contains "[[" (or a MEDIA: line) we stop feeding sentences to the TTS for this turn and
+                // remember how much of the raw stream was already spoken (chunkedLen = the drained prefix). At
+                // the end, ONLY the unspoken remainder (full.substring(chunkedLen)) goes through ReplyText and is
+                // spoken as one piece — nothing is read twice, nothing is skipped, and a [[tts:text]] block (which
+                // can only begin at or after that first "[[") is honoured because it lies inside the remainder.
+                var chunkSafe = true
+                var chunkedLen = 0
 
-                val full = gateway.chatStream(t, imgB64, onStatus = { tool ->
-                    // Agent is running a tool before it starts writing — surface it on the Thinking screen.
-                    main.post { if (gen == turnId && state == State.THINKING) ui(State.THINKING, "THINKING", "🔧  $tool", "“$t”") }
-                }) { delta ->
-                    if (gen != turnId) return@chatStream      // canceled mid-stream: stop updating/speaking
-                    sb.append(delta); streamAccum = sb.toString()
-                    val now = SystemClock.elapsedRealtime()
-                    if (!announced || now - lastDisplay > 120) {
-                        lastDisplay = now
-                        val disp = stripMarkdown(sb.toString())
-                        if (!announced) { announced = true; main.post { answerBroadcast("SPEAKING", disp) } }
-                        else main.post { streamText(disp) }
+                // Outgoing: /think: / /fast directives are prepended for the gateway only. `t` (what the user
+                // actually said) is what gets shown on the bubble, persisted and used for retry.
+                val sendText = Directives.prefix(t, cfg)
+                streaming = true
+                val full = try {
+                    gateway.chatStream(sendText, imgB64, onStatus = { tool ->
+                        // Agent is running a tool before it starts writing — surface it on the Thinking screen.
+                        main.post { if (gen == turnId && state == State.THINKING) ui(State.THINKING, "THINKING", "🔧  $tool", "“$t”") }
+                    }) { delta ->
+                        if (gen != turnId) return@chatStream      // canceled mid-stream: stop updating/speaking
+                        sb.append(delta); streamAccum = sb.toString()
+                        val now = SystemClock.elapsedRealtime()
+                        if (!announced || now - lastDisplay > 120) {
+                            lastDisplay = now
+                            // Live text: best-effort split so directives never flash on screen mid-stream.
+                            val disp = stripMarkdown(ReplyText.split(sb.toString()).display)
+                            if (!announced) { announced = true; main.post { answerBroadcast("SPEAKING", disp) } }
+                            else main.post { streamText(disp) }
+                        }
+                        if (chunkTts) {
+                            sentenceBuf.append(delta)
+                            if (chunkSafe && ReplyText.hasDirectives(sb)) {
+                                chunkSafe = false
+                                chunkedLen = sb.length - sentenceBuf.length   // everything before the undrained tail was spoken
+                            }
+                            if (chunkSafe) for (s in drainSentences(sentenceBuf)) tts.enqueue(stripMarkdown(s), false)
+                        }
                     }
-                    if (chunkTts) {
-                        sentenceBuf.append(delta)
-                        for (s in drainSentences(sentenceBuf)) tts.enqueue(stripMarkdown(s), false)
-                    }
-                }
+                } finally { streaming = false }
 
                 if (gen != turnId) return@execute             // canceled just as the stream finished
-                val fullClean = stripMarkdown(full)
-                lastReply = fullClean
+                // Split once: display (shown/persisted) vs spoken (TTS). See ReplyText.
+                val parts = ReplyText.split(full)
+                val fullClean = stripMarkdown(parts.display)
+                val spoken = stripMarkdown(parts.spoken)
+                lastReply = spoken; lastShown = fullClean
                 Conversation.add(this, cfg.sessionKey, Conversation.USER, t, image = newImgPath)
                 Conversation.add(this, cfg.sessionKey, Conversation.ASSISTANT, fullClean)
                 // Async: if you fired this and walked away (chat page not open), ping you with the result.
@@ -440,10 +470,14 @@ class PttService : Service() {
                 when {
                     !cfg.speakAloud -> {
                         main.post { enterRead() }                                          // text now; audio in background
-                        if (cfg.preGenAudio && isNetworkTts()) cachedAudio = tts.fetchToCache(fullClean)
+                        if (cfg.preGenAudio && isNetworkTts()) cachedAudio = tts.fetchToCache(spoken)
                     }
-                    chunkTts -> tts.enqueue(stripMarkdown(sentenceBuf.toString()), true)  // final -> onDone -> read
-                    else -> tts.speak(fullClean)                                          // Eleven / Venice / Kokoro / not-ready
+                    // Chunked: the tail. Either the last partial sentence (no directives seen), or — if we
+                    // stopped chunking — the whole unspoken remainder, split for directives. final -> onDone -> read
+                    chunkTts -> tts.enqueue(
+                        if (chunkSafe) stripMarkdown(sentenceBuf.toString())
+                        else stripMarkdown(ReplyText.split(full.substring(chunkedLen.coerceAtMost(full.length))).spoken), true)
+                    else -> tts.speak(spoken)                                             // Eleven / Venice / Kokoro / not-ready
                 }
             } catch (e: Exception) {
                 val canceled = gen != turnId ||
@@ -487,8 +521,13 @@ class PttService : Service() {
     /** Stop audio (and any in-flight stream) but keep the reply on screen. */
     private fun onMute() {
         gateway.cancel()
+        if (streaming) gateway.sendStop()   // mid-stream: tell the agent to stop too, not just drop the socket
         tts.stop()
-        if (streamAccum.isNotBlank()) lastReply = stripMarkdown(streamAccum)
+        if (streamAccum.isNotBlank()) {
+            // Whatever arrived so far, in both forms (a mute after the stream finished re-derives the same values).
+            val p = ReplyText.split(streamAccum)
+            lastReply = stripMarkdown(p.spoken); lastShown = stripMarkdown(p.display)
+        }
         enterRead()
     }
 
@@ -496,7 +535,7 @@ class PttService : Service() {
     private fun onSpeak() {
         if (lastReply.isBlank()) return
         tts.stop()
-        answerBroadcast("SPEAKING", lastReply)
+        answerBroadcast("SPEAKING", lastShown)   // show the display form, speak the spoken form
         val c = cachedAudio
         worker.execute {
             try { if (c != null && c.exists()) tts.playCached(c) else tts.speak(lastReply) }
@@ -515,7 +554,7 @@ class PttService : Service() {
     }
 
     private fun enterRead() {
-        answerBroadcast("READ", lastReply)
+        answerBroadcast("READ", lastShown)
         main.removeCallbacks(dismissRunnable)
         if (!attached) main.postDelayed(dismissRunnable, READ_TIMEOUT_MS)  // page stays; nothing to dismiss
     }
@@ -543,10 +582,12 @@ class PttService : Service() {
         when (state) {
             // LISTENING: safe to hard-stop capture. THINKING: don't touch file-STT mid-transcribe
             // (avoids a recognizer.close() race) — the gen guard drops its result; just cancel any
-            // recognizer + gateway call. SPEAKING: cancel the stream and stop audio.
+            // recognizer + gateway call. SPEAKING: cancel the stream and stop audio. In both, if a request
+            // was actually in flight, also send the server-side "/stop" so the agent halts its run rather
+            // than finishing the turn (and its tools) into a session we've stopped listening to.
             State.LISTENING -> cancelMic()
-            State.THINKING -> { if (usingRecognizer) srStt.cancel(); gateway.cancel() }
-            State.SPEAKING -> { gateway.cancel(); tts.stop() }
+            State.THINKING -> { if (usingRecognizer) srStt.cancel(); gateway.cancel(); if (streaming) gateway.sendStop() }
+            State.SPEAKING -> { gateway.cancel(); if (streaming) gateway.sendStop(); tts.stop() }
             else -> {}
         }
         done()
