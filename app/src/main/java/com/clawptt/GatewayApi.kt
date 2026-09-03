@@ -120,11 +120,22 @@ object GatewayApi {
                 ?: throw IllegalStateException("no sessions array in ${result.toString().take(600)}")
             else -> throw IllegalStateException("unexpected result type ${result::class.java.simpleName}")
         }
+        // Ground truth on the stored key format is undocumented (a header-routed key may be stored
+        // canonicalised, e.g. "agent:main:clawptt:…", and a `user`-routed legacy key may embed the
+        // user value) — so log a sample once per call, match by CONTAINS, and hand back the routable
+        // substring (from our prefix onward) as the session key so resume sends what the gateway routes by.
+        if (arr.length() > 0) {
+            val sample = (0 until minOf(arr.length(), 8)).mapNotNull { arr.optJSONObject(it)?.let { o -> firstString(o, "key", "sessionKey") } }
+            Log.i(TAG, "sessions_list: ${arr.length()} sessions; keys=$sample; first=${arr.optJSONObject(0)?.toString()?.take(600)}")
+        }
         val out = ArrayList<Session>()
+        val seen = HashSet<String>()
         for (i in 0 until arr.length()) {
             val s = arr.optJSONObject(i) ?: continue
-            val key = firstString(s, "key", "sessionKey") ?: continue
-            if (!key.startsWith(Config.GATEWAY_KEY_PREFIX)) continue
+            val stored = firstString(s, "key", "sessionKey") ?: continue
+            val at = ROUTABLE_PREFIXES.mapNotNull { p -> stored.indexOf(p).takeIf { it >= 0 } }.minOrNull() ?: continue
+            val key = stored.substring(at)
+            if (!seen.add(key)) continue
             val title = firstString(s, "title", "label", "displayName", "preview", "lastMessagePreview", "firstMessage")
                 ?.takeIf { it.isNotBlank() } ?: key
             val updated = listOf("updatedAt", "lastUpdate", "lastInteractionAt").firstNotNullOfOrNull { k -> toMillis(s.opt(k)) } ?: 0L
@@ -179,6 +190,9 @@ object GatewayApi {
             else -> result
         }
     }
+
+    /** Prefixes ClawPTT has ever routed by: app-owned header keys, and the legacy `user`-field keys. */
+    private val ROUTABLE_PREFIXES = listOf(Config.GATEWAY_KEY_PREFIX, "rabbit-r1:")
 
     private fun contentText(content: Any?): String = when (content) {
         is String -> content
