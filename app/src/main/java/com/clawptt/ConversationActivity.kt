@@ -73,6 +73,14 @@ class ConversationActivity : AppCompatActivity() {
     private val thinkingAnims = ArrayList<ValueAnimator>()
     private var hintView: View? = null               // the empty-state hint, removed on first turn
 
+    // The screen turning off (power button or auto-sleep) should dismiss this page so it doesn't linger
+    // over the lock screen — the same end state as the triple-click lock gesture's "finishUi". Registered
+    // for the whole activity lifetime (onCreate/onDestroy), not onResume/onPause, so we don't miss the
+    // broadcast in the race with the activity pausing as the screen goes dark.
+    private val screenOffReceiver = object : BroadcastReceiver() {
+        override fun onReceive(c: Context?, i: Intent?) { if (!isFinishing) finish() }
+    }
+
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(c: Context?, i: Intent?) {
             if (i == null) return
@@ -95,6 +103,8 @@ class ConversationActivity : AppCompatActivity() {
         // lock gesture (triple-click PTT) tells us to finish (see the receiver's "finishUi") so locking
         // reveals the clock and the next PTT press starts fresh at the listening panel.
         if (Build.VERSION.SDK_INT >= 27) { setShowWhenLocked(true); setTurnScreenOn(true) }
+        // Dismiss when the screen locks (power/auto-sleep), so we don't sit on top of the lock screen.
+        registerReceiver(screenOffReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF))
         window.statusBarColor = C(R.color.oc_bg)
         window.navigationBarColor = C(R.color.oc_bg)
         androidx.core.view.WindowCompat.getInsetsController(window, window.decorView)
@@ -758,5 +768,8 @@ class ConversationActivity : AppCompatActivity() {
         runCatching { unregisterReceiver(receiver) }
     }
 
-    override fun onDestroy() { super.onDestroy(); cancelThinking() }
+    override fun onDestroy() {
+        super.onDestroy(); cancelThinking()
+        runCatching { unregisterReceiver(screenOffReceiver) }
+    }
 }
