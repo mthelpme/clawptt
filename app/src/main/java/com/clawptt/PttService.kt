@@ -78,8 +78,6 @@ class PttService : Service() {
     @Volatile private var lastShown = ""
     @Volatile private var lastTranscript = ""
     @Volatile private var streamAccum = ""
-    // True only while a gateway request is actually in flight (chatStream running). Gates the server-side
-    // "/stop": cancelling during LISTENING (no request yet) or muting a finished answer must not send one.
     // Last live UI state, replayed to a page that attaches mid-turn (it misses the first broadcast).
     @Volatile private var lastPhase = ""
     @Volatile private var lastStatus = ""
@@ -574,11 +572,10 @@ class PttService : Service() {
         when (state) {
             // LISTENING: safe to hard-stop capture. THINKING: don't touch file-STT mid-transcribe
             // (avoids a recognizer.close() race) — the gen guard drops its result; just cancel any
-            // recognizer + gateway call. SPEAKING: cancel the stream and stop audio. In both, if a request
-            // was actually in flight, also send the server-side "/stop" so the agent halts its run rather
-            // than finishing the turn (and its tools) into a session we've stopped listening to.
+            // recognizer + gateway call. SPEAKING: cancel the stream and stop audio. Dropping the socket is
+            // all HTTP offers — slash commands like /stop aren't honoured on this ingress (verified).
             State.LISTENING -> cancelMic()
-            State.THINKING -> { if (usingRecognizer) srStt.cancel(); gateway.cancel(); }
+            State.THINKING -> { if (usingRecognizer) srStt.cancel(); gateway.cancel() }
             State.SPEAKING -> { gateway.cancel(); tts.stop() }
             else -> {}
         }
