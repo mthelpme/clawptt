@@ -194,27 +194,6 @@ class MainActivity : AppCompatActivity() {
             0f, 1500f, 50f, cfg.maxReplyTokens.toFloat(), { if (it.toInt() == 0) "Unlimited" else "${it.toInt()} tokens" }) { cfg.maxReplyTokens = it.toInt() })
         content.addView(hint("Caps how long a spoken reply can be (max_completion_tokens). Shorter = faster to hear."))
         content.addView(gap(10))
-        content.addView(toggleRow("Slash commands over HTTP", "Send /stop and the thinking/fast directives to the gateway", cfg.slashCommands) { cfg.slashCommands = it; render() })
-        content.addView(hint("Sends /stop to the gateway when you cancel, and the thinking/fast directives below. OpenClaw documents these for chat channels; use the probe to confirm your gateway honours them over HTTP."))
-        content.addView(gap(10))
-        content.addView(btn("Send /status probe", 0, C(R.color.oc_text_secondary), C(R.color.oc_stroke)) { probeStatus() },
-            LinearLayout.LayoutParams(MATCH_PARENT, dp(48f)))
-        content.addView(hint("A status card means directives work; a chatty answer means they don't."))
-        if (cfg.slashCommands) {   // directives are only sent when slash commands are on — hide the pickers otherwise
-            content.addView(gap(10))
-            content.addView(valueRow("Thinking level", cfg.thinkLevel.ifBlank { "default" }, mono = true) {
-                pickFromList("Thinking level", THINK_LEVELS, cfg.thinkLevel.ifBlank { "default" }) {
-                    cfg.thinkLevel = if (it == "default") "" else it; render()
-                }
-            })
-            content.addView(gap(10))
-            content.addView(valueRow("Fast mode", cfg.fastMode.ifBlank { "default" }, mono = true) {
-                pickFromList("Fast mode", FAST_MODES, cfg.fastMode.ifBlank { "default" }) {
-                    cfg.fastMode = if (it == "default") "" else it; render()
-                }
-            })
-        }
-        content.addView(gap(10))
         content.addView(toggleRow("Responses API", "Stream via /v1/responses instead of /v1/chat/completions", cfg.responsesApi) { cfg.responsesApi = it; render() })
         content.addView(hint("Stream via /v1/responses instead of /v1/chat/completions. Needs gateway.http.endpoints.responses.enabled on the gateway; falls back automatically if it's off."))
         content.addView(gap(10))
@@ -468,22 +447,6 @@ class MainActivity : AppCompatActivity() {
                 return@load
             }
             pickFromList("Agent", ids, cfg.model) { cfg.model = it; render() }
-        }
-    }
-
-    /** Posts "/status" through the normal chat path and shows whatever came back, so the user can see
-     *  whether this gateway honours slash directives over HTTP (a status card) or just chats about it. */
-    private fun probeStatus() {
-        if (cfg.baseUrl.isBlank() || cfg.token.isBlank()) {
-            Toast.makeText(this, "Set the gateway host and token first", Toast.LENGTH_SHORT).show(); return
-        }
-        Toast.makeText(this, "Probing\u2026", Toast.LENGTH_SHORT).show()
-        GatewayApi.probeStatus(cfg) { reply ->
-            if (reply.isNullOrBlank()) {
-                Toast.makeText(this, "No reply \u2014 check connection", Toast.LENGTH_LONG).show()
-            } else {
-                Dialogs.confirm(this, "Gateway said:", reply.trim(), "OK") {}
-            }
         }
     }
 
@@ -789,11 +752,5 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }.start()
-    }
-
-    private companion object {
-        /** "default" ↔ "" (no directive sent). */
-        val THINK_LEVELS = listOf("default", "off", "minimal", "low", "medium", "high", "xhigh", "adaptive", "max", "ultra")
-        val FAST_MODES = listOf("default", "on", "off", "auto")
     }
 }

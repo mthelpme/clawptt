@@ -39,13 +39,6 @@ class GatewayClient(private val cfg: Config) {
         .readTimeout(300, TimeUnit.SECONDS)
         .build()
 
-    // Short-lived client for the fire-and-forget `/stop` control message: bounded so a wedged
-    // gateway can't pin a background thread for minutes.
-    private val quickHttp: OkHttpClient = Net.base.newBuilder()
-        .connectTimeout(5, TimeUnit.SECONDS)
-        .callTimeout(8, TimeUnit.SECONDS)
-        .build()
-
     @Volatile private var currentCall: okhttp3.Call? = null
 
     /** Aborts the in-flight chat request (drops the connection to OpenClaw). */
@@ -64,7 +57,7 @@ class GatewayClient(private val cfg: Config) {
     }
 
     // ---------------------------------------------------------------------------------------------
-    // Request building — shared by both transports, sendStop() and GatewayApi.probeStatus().
+    // Request building — shared by both transports.
     // ---------------------------------------------------------------------------------------------
 
     /**
@@ -330,26 +323,6 @@ class GatewayClient(private val cfg: Config) {
     // ---------------------------------------------------------------------------------------------
     // Slash commands
     // ---------------------------------------------------------------------------------------------
-
-    /**
-     * Fire-and-forget `/stop` to the current session (same routing as a chat turn, `stream:false`).
-     * docs.openclaw.ai/tools/slash-commands lists `/stop` as a standalone command that aborts the
-     * running agent run for the session — useful because [cancel] only drops OUR connection; the
-     * gateway-side run (and any tool it's in the middle of) keeps going. Whether the OpenAI HTTP
-     * ingress honours in-band slash commands is unconfirmed in the docs, hence opt-in behind
-     * [Config.slashCommands] (no-op otherwise): if it isn't honoured, the LLM just sees "/stop" as a
-     * message in the thread. Response and errors are swallowed; runs on a background thread.
-     */
-    fun sendStop() {
-        if (!cfg.slashCommands) return
-        Thread {
-            runCatching {
-                executeRouted(quickHttp, track = false) { routed ->
-                    post("${cfg.baseUrl}/v1/chat/completions", chatBody("/stop", null, false, routed), routed, sse = false)
-                }.use { Log.i(TAG, "/stop sent → HTTP ${it.code}") }
-            }.onFailure { Log.w(TAG, "/stop failed: ${it.message}") }
-        }.apply { isDaemon = true; name = "clawptt-stop"; start() }
-    }
 
     companion object {
         private const val TAG = "ClawPTT"

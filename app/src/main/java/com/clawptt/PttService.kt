@@ -80,7 +80,6 @@ class PttService : Service() {
     @Volatile private var streamAccum = ""
     // True only while a gateway request is actually in flight (chatStream running). Gates the server-side
     // "/stop": cancelling during LISTENING (no request yet) or muting a finished answer must not send one.
-    @Volatile private var streaming = false
     // Last live UI state, replayed to a page that attaches mid-turn (it misses the first broadcast).
     @Volatile private var lastPhase = ""
     @Volatile private var lastStatus = ""
@@ -182,7 +181,7 @@ class PttService : Service() {
         val t = lastTranscript
         if (t.isBlank()) { flash("Nothing to retry"); return }
         if (state != State.IDLE && state != State.SPEAKING) { flash("…finish the current reply first"); return }
-        gateway.cancel(); if (streaming) gateway.sendStop(); tts.stop()   // SPEAKING may still be mid-stream
+        gateway.cancel(); tts.stop()   // SPEAKING may still be mid-stream
         turnId++
         handleTranscript(t, turnId)
     }
@@ -425,35 +424,29 @@ class PttService : Service() {
                 var chunkSafe = true
                 var chunkedLen = 0
 
-                // Outgoing: /think: / /fast directives are prepended for the gateway only. `t` (what the user
-                // actually said) is what gets shown on the bubble, persisted and used for retry.
-                val sendText = Directives.prefix(t, cfg)
-                streaming = true
-                val full = try {
-                    gateway.chatStream(sendText, imgB64, onStatus = { tool ->
-                        // Agent is running a tool before it starts writing — surface it on the Thinking screen.
-                        main.post { if (gen == turnId && state == State.THINKING) ui(State.THINKING, "THINKING", "🔧  $tool", "“$t”") }
-                    }) { delta ->
-                        if (gen != turnId) return@chatStream      // canceled mid-stream: stop updating/speaking
-                        sb.append(delta); streamAccum = sb.toString()
-                        val now = SystemClock.elapsedRealtime()
-                        if (!announced || now - lastDisplay > 120) {
-                            lastDisplay = now
-                            // Live text: best-effort split so directives never flash on screen mid-stream.
-                            val disp = stripMarkdown(ReplyText.split(sb.toString()).display)
-                            if (!announced) { announced = true; main.post { answerBroadcast("SPEAKING", disp) } }
-                            else main.post { streamText(disp) }
-                        }
-                        if (chunkTts) {
-                            sentenceBuf.append(delta)
-                            if (chunkSafe && ReplyText.hasDirectives(sb)) {
-                                chunkSafe = false
-                                chunkedLen = sb.length - sentenceBuf.length   // everything before the undrained tail was spoken
-                            }
-                            if (chunkSafe) for (s in drainSentences(sentenceBuf)) tts.enqueue(stripMarkdown(s), false)
-                        }
+                val full = gateway.chatStream(t, imgB64, onStatus = { tool ->
+                    // Agent is running a tool before it starts writing — surface it on the Thinking screen.
+                    main.post { if (gen == turnId && state == State.THINKING) ui(State.THINKING, "THINKING", "🔧  $tool", "“$t”") }
+                }) { delta ->
+                    if (gen != turnId) return@chatStream      // canceled mid-stream: stop updating/speaking
+                    sb.append(delta); streamAccum = sb.toString()
+                    val now = SystemClock.elapsedRealtime()
+                    if (!announced || now - lastDisplay > 120) {
+                        lastDisplay = now
+                        // Live text: best-effort split so directives never flash on screen mid-stream.
+                        val disp = stripMarkdown(ReplyText.split(sb.toString()).display)
+                        if (!announced) { announced = true; main.post { answerBroadcast("SPEAKING", disp) } }
+                        else main.post { streamText(disp) }
                     }
-                } finally { streaming = false }
+                    if (chunkTts) {
+                        sentenceBuf.append(delta)
+                        if (chunkSafe && ReplyText.hasDirectives(sb)) {
+                            chunkSafe = false
+                            chunkedLen = sb.length - sentenceBuf.length   // everything before the undrained tail was spoken
+                        }
+                        if (chunkSafe) for (s in drainSentences(sentenceBuf)) tts.enqueue(stripMarkdown(s), false)
+                    }
+                }
 
                 if (gen != turnId) return@execute             // canceled just as the stream finished
                 // Split once: display (shown/persisted) vs spoken (TTS). See ReplyText.
@@ -521,7 +514,6 @@ class PttService : Service() {
     /** Stop audio (and any in-flight stream) but keep the reply on screen. */
     private fun onMute() {
         gateway.cancel()
-        if (streaming) gateway.sendStop()   // mid-stream: tell the agent to stop too, not just drop the socket
         tts.stop()
         if (streamAccum.isNotBlank()) {
             // Whatever arrived so far, in both forms (a mute after the stream finished re-derives the same values).
@@ -586,8 +578,8 @@ class PttService : Service() {
             // was actually in flight, also send the server-side "/stop" so the agent halts its run rather
             // than finishing the turn (and its tools) into a session we've stopped listening to.
             State.LISTENING -> cancelMic()
-            State.THINKING -> { if (usingRecognizer) srStt.cancel(); gateway.cancel(); if (streaming) gateway.sendStop() }
-            State.SPEAKING -> { gateway.cancel(); if (streaming) gateway.sendStop(); tts.stop() }
+            State.THINKING -> { if (usingRecognizer) srStt.cancel(); gateway.cancel(); }
+            State.SPEAKING -> { gateway.cancel(); tts.stop() }
             else -> {}
         }
         done()

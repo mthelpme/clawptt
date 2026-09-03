@@ -83,34 +83,6 @@ object GatewayApi {
         }
     }
 
-    /**
-     * Sends a bare `/status` as a NON-streaming chat turn to the current session (same routing as a
-     * real turn) and returns the assistant text. Settings shows it verbatim: a status card
-     * (context usage, model, toggles — docs concepts/session "/status in chat") means the HTTP
-     * ingress honours slash commands and [Config.slashCommands] is safe to enable; an LLM reply
-     * chatting about "/status" means it doesn't. null on any failure.
-     */
-    fun probeStatus(cfg: Config, cb: (String?) -> Unit) {
-        bg {
-            val gw = GatewayClient(cfg)
-            val text = runCatching {
-                gw.executeRouted(http, track = false) { routed ->
-                    gw.applyHeaders(Request.Builder().url("${cfg.baseUrl}/v1/chat/completions"), routed)
-                        .post(gw.chatBody(Directives.statusProbe(), null, stream = false, headerRouted = routed)
-                            .toString().toRequestBody(JSON))
-                        .build()
-                }.use { resp ->
-                    val body = resp.body?.string().orEmpty()
-                    if (!resp.isSuccessful) { Log.w(TAG, "/status probe HTTP ${resp.code}: ${body.take(200)}"); return@use null }
-                    // Non-streaming chat-completions shape: choices[0].message.content (string or parts).
-                    val msg = JSONObject(body).getJSONArray("choices").getJSONObject(0).optJSONObject("message")
-                    msg?.let { contentText(it.opt("content")) }?.takeIf { it.isNotBlank() }
-                }
-            }.getOrElse { Log.w(TAG, "/status probe failed: ${it.message}"); null }
-            main.post { cb(text) }
-        }
-    }
-
     // ---------------------------------------------------------------------------------------------
     // /tools/invoke plumbing
     // ---------------------------------------------------------------------------------------------

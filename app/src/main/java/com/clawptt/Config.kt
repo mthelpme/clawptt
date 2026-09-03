@@ -196,25 +196,6 @@ class Config(context: Context) {
         set(v) = prefs.edit().putInt("maxReplyTokens", v).apply()
 
     /**
-     * In-band slash commands / directives over HTTP (`/stop` on cancel, `/think:<level>` and
-     * `/fast <mode>` prefixes). The docs describe these for "any channel" but don't confirm the
-     * OpenAI HTTP path, so this is opt-in: Settings has a "Send /status" probe to verify first.
-     */
-    var slashCommands: Boolean
-        get() = prefs.getBoolean("slashCommands", false)
-        set(v) = prefs.edit().putBoolean("slashCommands", v).apply()
-
-    // Thinking level directive: "" (gateway default) | off | minimal | low | medium | high | xhigh | adaptive | max | ultra
-    var thinkLevel: String
-        get() = prefs.getString("thinkLevel", "") ?: ""
-        set(v) = prefs.edit().putString("thinkLevel", v.trim()).apply()
-
-    // Fast-mode directive: "" (gateway default) | on | off | auto
-    var fastMode: String
-        get() = prefs.getString("fastMode", "") ?: ""
-        set(v) = prefs.edit().putString("fastMode", v.trim()).apply()
-
-    /**
      * Stream via `/v1/responses` (named SSE events, documented `instructions` field for the system
      * prompt) instead of `/v1/chat/completions`. Off by default: the endpoint must be enabled on the
      * gateway (`gateway.http.endpoints.responses.enabled`); the client falls back on 404.
