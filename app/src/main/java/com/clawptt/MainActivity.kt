@@ -193,12 +193,6 @@ class MainActivity : AppCompatActivity() {
         content.addView(sliderRow("Max reply length", "Longest spoken reply the gateway may return",
             0f, 1500f, 50f, cfg.maxReplyTokens.toFloat(), { if (it.toInt() == 0) "Unlimited" else "${it.toInt()} tokens" }) { cfg.maxReplyTokens = it.toInt() })
         content.addView(hint("Caps how long a spoken reply can be (max_completion_tokens). Shorter = faster to hear."))
-        content.addView(gap(10))
-        content.addView(toggleRow("Responses API", "Stream via /v1/responses instead of /v1/chat/completions", cfg.responsesApi) { cfg.responsesApi = it; render() })
-        content.addView(hint("Stream via /v1/responses instead of /v1/chat/completions. Needs gateway.http.endpoints.responses.enabled on the gateway; falls back automatically if it's off."))
-        content.addView(gap(10))
-        content.addView(toggleRow("Threads on gateway", "New conversations get an app-owned session key", cfg.gatewayThreads) { cfg.gatewayThreads = it; render() })
-        content.addView(hint("New conversations get an app-owned session key so they can be listed and resumed from the gateway (Threads \u2192 \u2018On gateway\u2019). Existing threads keep working as before."))
 
         sectionHeader("Speech to text")
         content.addView(sttPicker())

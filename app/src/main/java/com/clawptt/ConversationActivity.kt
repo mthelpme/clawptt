@@ -769,41 +769,7 @@ class ConversationActivity : AppCompatActivity() {
             items.add(Dialogs.Item((if (active) "•  " else "     ") + c.title, marked = active,
                 onLong = { conversationActions(c) }) { switchTo(c.key) })
         }
-        if (cfg.gatewayThreads) items.add(Dialogs.Item("☁  On gateway…") { pickGatewayThreads() })
         Dialogs.menu(this, "Conversations", items, closeLabel = "Close")
-    }
-
-    /**
-     * Gateway-side threads (sessions_list over POST /tools/invoke) not already stored locally — those show
-     * in the main switcher. Tap = resume: point the session key at it and pull its history into the store.
-     */
-    private fun pickGatewayThreads() {
-        Toast.makeText(this, "Loading gateway threads…", Toast.LENGTH_SHORT).show()
-        GatewayApi.sessionsList(cfg) { sessions ->
-            if (isDestroyed) return@sessionsList
-            if (sessions == null) { Toast.makeText(this, "Gateway threads not available (tools/invoke)", Toast.LENGTH_SHORT).show(); return@sessionsList }
-            val local = Conversation.list(this).map { it.key }.toSet()
-            val remote = sessions.filter { it.key !in local }.sortedByDescending { it.updatedMs }
-            if (remote.isEmpty()) { Toast.makeText(this, "No other threads on the gateway", Toast.LENGTH_SHORT).show(); return@sessionsList }
-            val now = System.currentTimeMillis()
-            Dialogs.menu(this, "On gateway", remote.map { sn ->
-                val active = sn.key == cfg.sessionKey
-                val title = sn.title.ifBlank { "Untitled" }
-                val ago = if (sn.updatedMs > 0) DateUtils.getRelativeTimeSpanString(sn.updatedMs, now, DateUtils.MINUTE_IN_MILLIS) else "—"
-                Dialogs.Item((if (active) "•  " else "     ") + "$title  ·  $ago", marked = active) { resumeGatewayThread(sn.key, title) }
-            }, closeLabel = "Close")
-        }
-    }
-
-    /** Resume a gateway session: switch to its key now, then import its transcript (if readable) and reseed. */
-    private fun resumeGatewayThread(key: String, title: String) {
-        switchTo(key)   // continuity is immediate — the gateway holds the history even if we can't fetch it
-        GatewayApi.sessionsHistory(cfg, key) { hist ->
-            if (isDestroyed || cfg.sessionKey != key) return@sessionsHistory   // user moved on meanwhile
-            if (hist == null) { Toast.makeText(this, "Resumed (history not available)", Toast.LENGTH_SHORT).show(); return@sessionsHistory }
-            Conversation.importThread(this, key, title, hist.map { Triple(it.role, it.text, it.ts) })
-            seed()
-        }
     }
 
     /** Long-press a thread → rename or delete it. */

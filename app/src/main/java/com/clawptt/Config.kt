@@ -195,28 +195,6 @@ class Config(context: Context) {
         get() = prefs.getInt("maxReplyTokens", 0)
         set(v) = prefs.edit().putInt("maxReplyTokens", v).apply()
 
-    /**
-     * Stream via `/v1/responses` (named SSE events, documented `instructions` field for the system
-     * prompt) instead of `/v1/chat/completions`. Off by default: the endpoint must be enabled on the
-     * gateway (`gateway.http.endpoints.responses.enabled`); the client falls back on 404.
-     */
-    var responsesApi: Boolean
-        get() = prefs.getBoolean("responsesApi", false)
-        set(v) = prefs.edit().putBoolean("responsesApi", v).apply()
-
-    /**
-     * Gateway-backed threads: new conversations get an app-owned key ("clawptt:<uuid>") sent as the
-     * `x-openclaw-session-key` header (instead of the `user` field), so they are listable/resumable via
-     * `POST /tools/invoke` (sessions_list / sessions_history). Existing "rabbit-r1:" threads keep using
-     * `user` — the gateway's user→session derivation is undocumented, so they can't be migrated.
-     */
-    var gatewayThreads: Boolean
-        get() = prefs.getBoolean("gatewayThreads", false)
-        set(v) = prefs.edit().putBoolean("gatewayThreads", v).apply()
-
-    /** True for app-owned keys routed by header (see [gatewayThreads]); false for legacy `user`-routed keys. */
-    fun isGatewayKey(key: String) = key.startsWith(GATEWAY_KEY_PREFIX)
-
     val isConfigured: Boolean get() = baseUrl.isNotEmpty() && token.isNotEmpty()
 
     /**
@@ -232,8 +210,7 @@ class Config(context: Context) {
         set(v) = prefs.edit().putString("sessionKey", v).apply()   // resume an existing thread
 
     fun newConversation() {
-        val prefix = if (gatewayThreads) GATEWAY_KEY_PREFIX else "rabbit-r1:"
-        prefs.edit().putString("sessionKey", "$prefix${java.util.UUID.randomUUID()}").apply()
+        prefs.edit().putString("sessionKey", "rabbit-r1:${java.util.UUID.randomUUID()}").apply()
     }
 
     /**
@@ -307,7 +284,6 @@ class Config(context: Context) {
 
         /** Default system prompt — tuned for OpenClaw on the Rabbit R1: tiny screen, push-to-talk in,
          *  text-to-speech out, so replies must be short and speakable. Editable in Settings. */
-        const val GATEWAY_KEY_PREFIX = "clawptt:"   // app-owned session keys (x-openclaw-session-key)
         const val DEFAULT_SYSTEM_PROMPT =
             "You are the voice assistant on a Rabbit R1 — a tiny handheld with a small screen, spoken to " +
             "by push-to-talk and answering out loud through text-to-speech, connected to an OpenClaw agent. " +

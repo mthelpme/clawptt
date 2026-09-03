@@ -101,34 +101,6 @@ object Conversation {
         return n
     }
 
-    /**
-     * Replace thread `key` with a gateway transcript (sessions_history) so a resumed gateway session shows
-     * its history locally. `msgs` = (role, text, ts); roles map onto [USER]/[ASSISTANT], anything else
-     * (system/tool) is dropped. Same record shape [add] writes; the index entry is created or updated in
-     * place (never duplicated) with `title` (or the first user line when blank), so it appears in [list].
-     */
-    fun importThread(ctx: Context, key: String, title: String, msgs: List<Triple<String, String, Long>>) {
-        if (key.isBlank()) return
-        val arr = JSONArray()
-        for ((role, text, ts) in msgs) {
-            val r = when (role.lowercase()) { USER -> USER; ASSISTANT -> ASSISTANT; else -> continue }
-            if (text.isBlank()) continue
-            arr.put(JSONObject().put("r", r).put("t", text).put("ts", if (ts > 0) ts else System.currentTimeMillis()))
-        }
-        val trimmed = if (arr.length() <= CAP) arr else JSONArray().apply {
-            for (i in (arr.length() - CAP) until arr.length()) put(arr.getJSONObject(i))
-        }
-        val idx = JSONArray(prefs(ctx).getString(INDEX, "[]"))
-        var found: JSONObject? = null
-        for (i in 0 until idx.length()) if (idx.getJSONObject(i).getString("k") == key) { found = idx.getJSONObject(i); break }
-        val entry = found ?: JSONObject().put("k", key).put("title", "").also { idx.put(it) }
-        val firstUser = (0 until trimmed.length()).map { trimmed.getJSONObject(it) }.firstOrNull { it.optString("r") == USER }
-            ?.optString("t").orEmpty().trim().replace('\n', ' ')
-        val t = title.trim().ifBlank { entry.optString("title") }.ifBlank { firstUser }
-        entry.put("title", t.take(TITLE_MAX)).put("n", trimmed.length())
-            .put("ts", if (trimmed.length() > 0) trimmed.getJSONObject(trimmed.length() - 1).optLong("ts") else System.currentTimeMillis())
-        prefs(ctx).edit().putString(msgKey(key), trimmed.toString()).putString(INDEX, idx.toString()).apply()
-    }
 
     private fun touchIndex(ctx: Context, key: String, role: String, text: String, count: Int) {
         val idx = JSONArray(prefs(ctx).getString(INDEX, "[]"))
