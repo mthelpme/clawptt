@@ -468,7 +468,7 @@ class PttActivity : Activity() {
         listenStart = SystemClock.elapsedRealtime(); statusTimer.visibility = View.VISIBLE; ui.post(timerTick)
         sessionReady = false; pendingCaptureTurn = -1
 
-        val tv = TextureView(this)
+        val tv = TextureView(this).apply { isOpaque = false }   // letterbox strips show the card (see configureTransform)
         visionPreview = tv
         tv.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
             override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) { openVisionCamera() }
@@ -518,8 +518,15 @@ class PttActivity : Activity() {
             val id = cm.cameraIdList.firstOrNull() ?: run { send(PttService.ACTION_VISION_NO_CAMERA); return }
             val chars = cm.getCameraCharacteristics(id)
             val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-            map?.getOutputSizes(ImageFormat.JPEG)?.let { jpegSize = pickSize(it, 1280) }
-            map?.getOutputSizes(SurfaceTexture::class.java)?.let { previewSize = pickSize(it, 1280) }
+            // Preview and still MUST share an aspect ratio: the R1 sensor is 4:3, and picking each stream by
+            // raw pixel count let the JPEG land on 1920×1080 (16:9) — a crop of the 4:3 frame the preview
+            // showed, so the sides of the shot went missing. Prefer the sensor's native aspect for the
+            // preview, then pick the still to match the preview exactly.
+            val native = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+                ?.let { it.width().toFloat() / it.height() }
+            map?.getOutputSizes(SurfaceTexture::class.java)?.let { previewSize = pickSize(it, 1280, native) }
+            val previewAspect = previewSize.width.toFloat() / previewSize.height
+            map?.getOutputSizes(ImageFormat.JPEG)?.let { jpegSize = pickSize(it, 1280, previewAspect) }
             // Everything below allocates — only reached once we know we have a surface, permission and a camera id.
             startCamThread()
             val gen = camGen   // this open's generation; a close that lands before onOpened bumps it and orphans the callbacks
@@ -616,23 +623,34 @@ class PttActivity : Activity() {
         f.absolutePath
     }.getOrNull()
 
-    private fun pickSize(sizes: Array<Size>, target: Int): Size =
-        sizes.filter { maxOf(it.width, it.height) <= target * 1.5 }.maxByOrNull { it.width.toLong() * it.height }
+    /**
+     * Largest size under the cap, restricted to [aspect] (w/h, ±2%) when given and any size matches it;
+     * otherwise the old "largest under the cap" rule, then the smallest size as a last resort.
+     */
+    private fun pickSize(sizes: Array<Size>, target: Int, aspect: Float? = null): Size {
+        val underCap = sizes.filter { maxOf(it.width, it.height) <= target * 1.5 }
+        val matching = if (aspect == null) emptyList()
+            else underCap.filter { kotlin.math.abs(it.width.toFloat() / it.height - aspect) < aspect * 0.02f }
+        return (matching.ifEmpty { underCap }).maxByOrNull { it.width.toLong() * it.height }
             ?: sizes.minByOrNull { maxOf(it.width, it.height) } ?: Size(1280, 960)
+    }
 
     /**
      * The framework already presents the rear preview rotated upright (portrait), so we don't rotate —
-     * we only fix the aspect: center-crop the portrait content (sensorH × sensorW) to FILL the view,
-     * which the default fill-stretch otherwise squeezes.
+     * we only fix the aspect, which the default fill-stretch otherwise squeezes. The portrait content
+     * (sensorH × sensorW) is scaled to FIT inside the view, not fill it: the still is picked to the same
+     * aspect as the preview, so fitting means the whole frame you aim with is exactly the frame that's
+     * sent — a fill-crop would hide the top and bottom edges of what the shot actually contains. The
+     * TextureView is non-opaque so the letterbox strips show the card behind it.
      */
     private fun configureTransform(viewW: Int, viewH: Int) {
         val tv = visionPreview ?: return
         if (viewW == 0 || viewH == 0) return
         val dispW = previewSize.height.toFloat()   // upright (portrait) width  = sensor height
         val dispH = previewSize.width.toFloat()    // upright (portrait) height = sensor width
-        val fill = maxOf(viewW / dispW, viewH / dispH)
+        val fit = minOf(viewW / dispW, viewH / dispH)
         val m = Matrix()
-        m.postScale((dispW * fill) / viewW, (dispH * fill) / viewH, viewW / 2f, viewH / 2f)
+        m.postScale((dispW * fit) / viewW, (dispH * fit) / viewH, viewW / 2f, viewH / 2f)
         tv.setTransform(m)
     }
 
