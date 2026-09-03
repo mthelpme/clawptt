@@ -15,14 +15,20 @@ object Haptics {
     private const val ACT = "/sys/class/leds/vibrator/activate"
 
     // SELinux blocks the non-root app from even stat-ing sysfs_vibrator, so File.exists() lies (false).
-    // Check via root instead and cache it (used to decide whether to show the Settings toggle).
+    // Check via root instead and cache it (used to decide whether to show the Settings toggle). The
+    // probe goes through [Root] so it can't hang on an unanswered grant prompt; a timeout (-1) is NOT
+    // cached — the user may simply be slow tapping "Grant" — so the next call re-probes. A definite
+    // answer (exit 0 / non-zero, incl. a denied su) is cached for the process lifetime as before.
+    // MainActivity pre-warms this on a background thread; call it off the main thread.
     @Volatile private var availableCache: Boolean? = null
     fun available(): Boolean = availableCache ?: run {
-        val ok = runCatching { Runtime.getRuntime().exec(arrayOf("su", "-c", "test -e $ACT")).waitFor() == 0 }.getOrDefault(false)
-        availableCache = ok; ok
+        val code = Root.run("test -e $ACT")
+        val ok = code == 0
+        if (code != -1) availableCache = ok
+        ok
     }
 
-    private fun sh(cmd: String) = runCatching { Runtime.getRuntime().exec(arrayOf("su", "-c", cmd)).waitFor() }
+    private fun sh(cmd: String) = Root.run(cmd)
 
     /** One pulse of ~ms milliseconds (a confirmation tick). Call off the main thread — it shells out.
      *  This regulator/ERM motor needs a real spin-up window, so keep pulses ≳50ms to be felt. */

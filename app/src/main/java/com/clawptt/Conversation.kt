@@ -79,6 +79,28 @@ object Conversation {
         prefs(ctx).edit().remove(msgKey(key)).putString(INDEX, kept.toString()).apply()
     }
 
+    /**
+     * Delete vision JPEGs in cacheDir (`vision_<n>.jpg`) that no thread references any more. [clear] only
+     * removes a thread's own photos; a cancelled turn or a failed send leaves its capture behind forever.
+     * `keep` = paths the caller still needs that aren't in any thread — the per-thread active photos from
+     * Config, which this file can't read (no Config instance here). Files younger than 10 minutes are
+     * left alone so an in-flight capture (written before its message is stored) is never swept. Disk IO:
+     * call off the main thread. Returns the number of files deleted.
+     */
+    fun pruneOrphanImages(ctx: Context, keep: Set<String>): Int {
+        val referenced = HashSet<String>()
+        keep.forEach { referenced.add(File(it).absolutePath) }
+        list(ctx).forEach { c -> all(ctx, c.key).forEach { m -> m.image?.let { referenced.add(File(it).absolutePath) } } }
+        val cutoff = System.currentTimeMillis() - 10 * 60 * 1000L
+        val files = ctx.cacheDir.listFiles { f -> f.isFile && f.name.startsWith("vision_") && f.name.endsWith(".jpg") } ?: return 0
+        var n = 0
+        for (f in files) {
+            if (f.absolutePath in referenced || f.lastModified() >= cutoff) continue
+            if (runCatching { f.delete() }.getOrDefault(false)) n++
+        }
+        return n
+    }
+
     private fun touchIndex(ctx: Context, key: String, role: String, text: String, count: Int) {
         val idx = JSONArray(prefs(ctx).getString(INDEX, "[]"))
         var found: JSONObject? = null

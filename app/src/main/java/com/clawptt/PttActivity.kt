@@ -18,6 +18,8 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.params.OutputConfiguration
+import android.hardware.camera2.params.SessionConfiguration
 import android.media.AudioManager
 import android.media.ImageReader
 import android.graphics.ImageFormat
@@ -50,6 +52,7 @@ import android.widget.TextView
 import android.widget.Toast
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.Executor
 
 /**
  * openclaw PTT panel. Show-when-locked, keep-screen-on. Status / center / action skeleton.
@@ -85,12 +88,18 @@ class PttActivity : Activity() {
     private var answerScroll: ScrollView? = null   // set on the answer screen so the wheel scrolls it
 
     // ---- Vision mode camera (only alive during a VISION turn) ----
+    // visionPreview outlives the camera: closeVisionCamera() (onPause, after a still) leaves it in place so
+    // onResume can reopen onto the same TextureView; only render() drops it, when the VISION screen is torn down.
     private var visionPreview: TextureView? = null
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
     private var imageReader: ImageReader? = null
     private var camThread: HandlerThread? = null
-    private var camHandler: Handler? = null
+    @Volatile private var camHandler: Handler? = null   // read on the camera thread (callback guards), written on main
+    // Open-generation counter: bumped by every closeVisionCamera(), captured when openCamera() is issued and
+    // re-checked in onOpened/onConfigured — a device/session that lands AFTER the close that outran it is
+    // closed on the spot instead of being stored (and leaked) into a state that has already been torn down.
+    @Volatile private var camGen = 0
     private var previewSurface: Surface? = null
     private var previewSize = Size(1280, 960)
     private var jpegSize = Size(1280, 960)
@@ -247,7 +256,10 @@ class PttActivity : Activity() {
         stopBreathe(); liveAnims.forEach { it.cancel() }; liveAnims.clear()
         ui.removeCallbacks(timerTick); ui.removeCallbacks(thinkTick)
         statusTimer.visibility = View.GONE; cancelBtn.visibility = View.GONE; chatBtn.visibility = View.GONE; muteBtn.visibility = View.GONE
-        if (renderedPhase == "VISION" && phase != "VISION" && !visionCapturing) closeVisionCamera()   // leaving vision → release the camera (unless a shot is mid-flight)
+        if (renderedPhase == "VISION" && phase != "VISION") {
+            if (!visionCapturing) closeVisionCamera()   // leaving vision → release the camera (unless a shot is mid-flight)
+            visionPreview = null   // the TextureView goes with removeAllViews() below — this is the ONLY place the ref is dropped
+        }
         center.removeAllViews(); actions.removeAllViews(); detach(mascot); detach(glow)
         if (phase != "SPEAKING" && phase != "READ") { volShown = false; detach(volWrap); ui.removeCallbacks(hideVol); answerRowRef = null; answerScroll = null }   // answer-only
         when (phase) {
@@ -489,11 +501,18 @@ class PttActivity : Activity() {
         camHandler = Handler(camThread!!.looper)
     }
 
+    /**
+     * Called from the TextureView listener (fresh surface) and from onResume (surface survived a pause).
+     * Idempotent: a no-op while the camera is open or opening. Every bail-out happens BEFORE anything is
+     * allocated — no orphaned HandlerThread / ImageReader if the surface isn't there yet (the listener
+     * will call us back when it is).
+     */
     private fun openVisionCamera() {
+        if (cameraDevice != null || camThread != null) return   // already open / opening → never double-open
+        val st = visionPreview?.surfaceTexture ?: return       // no surface yet → onSurfaceTextureAvailable retries
         if (checkSelfPermission(android.Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             send(PttService.ACTION_VISION_NO_CAMERA); return   // can't prompt over the lock screen → voice fallback
         }
-        startCamThread()
         val cm = getSystemService(CameraManager::class.java)
         runCatching {
             val id = cm.cameraIdList.firstOrNull() ?: run { send(PttService.ACTION_VISION_NO_CAMERA); return }
@@ -501,24 +520,34 @@ class PttActivity : Activity() {
             val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             map?.getOutputSizes(ImageFormat.JPEG)?.let { jpegSize = pickSize(it, 1280) }
             map?.getOutputSizes(SurfaceTexture::class.java)?.let { previewSize = pickSize(it, 1280) }
+            // Everything below allocates — only reached once we know we have a surface, permission and a camera id.
+            startCamThread()
+            val gen = camGen   // this open's generation; a close that lands before onOpened bumps it and orphans the callbacks
             imageReader = ImageReader.newInstance(jpegSize.width, jpegSize.height, ImageFormat.JPEG, 2)
                 .apply { setOnImageAvailableListener(readerListener, camHandler) }
-            val st = visionPreview?.surfaceTexture ?: return
             st.setDefaultBufferSize(previewSize.width, previewSize.height)
             previewSurface = Surface(st)
             ui.post { configureTransform(visionPreview?.width ?: 0, visionPreview?.height ?: 0) }
-            cm.openCamera(id, deviceCb, camHandler)
+            cm.openCamera(id, deviceCb(gen), camHandler)
         }.onFailure {
-            Log.w("ClawPTT", "vision openCamera failed: ${it.message}"); send(PttService.ACTION_VISION_NO_CAMERA)
+            Log.w("ClawPTT", "vision openCamera failed: ${it.message}")
+            closeVisionCamera()   // don't leave a half-built thread/reader behind; the phase change that follows would close anyway
+            send(PttService.ACTION_VISION_NO_CAMERA)
         }
     }
 
-    private val deviceCb = object : CameraDevice.StateCallback() {
+    /** Device callback bound to one open generation — anything arriving after that generation's close is discarded. */
+    private fun deviceCb(gen: Int) = object : CameraDevice.StateCallback() {
         override fun onOpened(dev: CameraDevice) {
-            if (visionPreview == null || camHandler == null) { dev.close(); return }   // closed while opening → don't keep it
+            if (gen != camGen || camHandler == null) { dev.close(); return }   // closed while opening → don't keep it
             cameraDevice = dev
-            runCatching { dev.createCaptureSession(listOfNotNull(previewSurface, imageReader?.surface), sessionCb, camHandler) }
-                .onFailure { Log.w("ClawPTT", "vision session create failed: ${it.message}") }
+            // SessionConfiguration (API 28+) instead of the deprecated createCaptureSession(List, cb, Handler);
+            // the executor just funnels the callbacks onto the camera thread like the Handler used to.
+            runCatching {
+                val outputs = listOfNotNull(previewSurface, imageReader?.surface).map { OutputConfiguration(it) }
+                val onCamThread = Executor { r -> camHandler?.post(r) }   // handler gone (closed) → callback dropped
+                dev.createCaptureSession(SessionConfiguration(SessionConfiguration.SESSION_REGULAR, outputs, onCamThread, sessionCb(gen)))
+            }.onFailure { Log.w("ClawPTT", "vision session create failed: ${it.message}") }
         }
         override fun onDisconnected(dev: CameraDevice) { dev.close(); if (cameraDevice === dev) cameraDevice = null }
         override fun onError(dev: CameraDevice, e: Int) {
@@ -526,8 +555,10 @@ class PttActivity : Activity() {
         }
     }
 
-    private val sessionCb = object : CameraCaptureSession.StateCallback() {
+    /** Session callback for one open generation; a stale session (its device already closed) is closed, not stored. */
+    private fun sessionCb(gen: Int) = object : CameraCaptureSession.StateCallback() {
         override fun onConfigured(s: CameraCaptureSession) {
+            if (gen != camGen) { runCatching { s.close() }; return }   // closeVisionCamera() ran between createCaptureSession and here
             captureSession = s
             val dev = cameraDevice ?: return
             val ps = previewSurface ?: return
@@ -605,14 +636,18 @@ class PttActivity : Activity() {
         tv.setTransform(m)
     }
 
+    /**
+     * Releases the camera pipeline but NOT the TextureView (visionPreview) — it stays so onResume /
+     * onSurfaceTextureAvailable can reopen onto it after a pause. render() drops it when leaving VISION.
+     */
     private fun closeVisionCamera() {
+        camGen++   // first: any onOpened/onConfigured still in flight for the old open now sees a stale generation
         sessionReady = false; pendingCaptureTurn = -1
         runCatching { captureSession?.close() }; captureSession = null
         runCatching { cameraDevice?.close() }; cameraDevice = null
         runCatching { imageReader?.close() }; imageReader = null
         runCatching { previewSurface?.release() }; previewSurface = null
         camThread?.quitSafely(); camThread = null; camHandler = null
-        visionPreview = null
     }
 
     // ---------- blocks ----------
@@ -791,6 +826,11 @@ class PttActivity : Activity() {
         val f = IntentFilter(PttService.ACTION_STATE)
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(receiver, f, Context.RECEIVER_NOT_EXPORTED)
         else @Suppress("UnspecifiedRegisterReceiverFlag") registerReceiver(receiver, f)
+        // Back mid-VISION: onPause closed the camera but the TextureView survived (only render() drops it).
+        // If its surface is still alive (paused, not stopped) no onSurfaceTextureAvailable will ever fire, so
+        // reopen here; if the surface was destroyed, the listener reopens when the new one lands. Either way
+        // openVisionCamera() is a no-op while a device is open/opening, so the two paths can't double-open.
+        if (renderedPhase == "VISION" && cameraDevice == null && visionPreview?.isAvailable == true) openVisionCamera()
     }
     override fun onPause() {
         super.onPause(); runCatching { unregisterReceiver(receiver) }

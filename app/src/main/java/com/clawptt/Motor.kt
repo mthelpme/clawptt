@@ -8,7 +8,8 @@ package com.clawptt
  *   STOW (90)  = parked.
  * `set()` blocks only on `su` returning (the write completing) — NOT on the physical motor finishing
  * its travel, so callers must add their own settle delay before opening the camera. Call off the main
- * thread (it shells out to su).
+ * thread (it shells out to su via [Root], so it returns within [Root.DEFAULT_TIMEOUT_MS] even if the
+ * grant prompt is left hanging).
  */
 object Motor {
     private const val NODE = "/sys/devices/platform/step_motor_ms35774/orientation"
@@ -16,8 +17,5 @@ object Motor {
     const val REAR = 180
     const val STOW = 90
 
-    fun set(pos: Int): Boolean = try {
-        val p = Runtime.getRuntime().exec(arrayOf("su", "-c", "echo $pos > $NODE"))
-        p.waitFor() == 0
-    } catch (e: Exception) { false }
+    fun set(pos: Int): Boolean = Root.ok("echo $pos > $NODE")
 }

@@ -16,6 +16,8 @@ import android.text.TextUtils
 import android.text.format.DateUtils
 import android.text.method.LinkMovementMethod
 import android.text.util.Linkify
+import android.util.Log
+import android.util.LruCache
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
@@ -25,6 +27,7 @@ import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -47,6 +50,24 @@ import java.text.SimpleDateFormat
  * clears it alongside Config.newConversation().
  */
 class ConversationActivity : AppCompatActivity() {
+
+    companion object {
+        private const val TAG = "ClawPTT"
+        /** Messages further apart than this get a centered time label between them (seed + live). */
+        private const val DIVIDER_GAP_MS = 15 * 60 * 1000L
+
+        /**
+         * Chat thumbnails keyed by "path@mtime". Lives in the companion so it survives reseeds (thread
+         * switch, text-scale change, background catch-up) and activity recreation — seed() used to
+         * re-decode every photo in the thread each time, ~4 MB ARGB apiece, an OOM candidate on the R1.
+         * Bounded to 1/8 of the heap by bitmap bytes; LRU eviction handles long threads. The mtime is in
+         * the key because vision_<n>.jpg names are reused across app restarts (PttService.turnId restarts
+         * at 0), so a path alone could hand back the previous photo written to that name.
+         */
+        private val thumbCache = object : LruCache<String, Bitmap>((Runtime.getRuntime().maxMemory() / 8).toInt()) {
+            override fun sizeOf(key: String, value: Bitmap) = value.byteCount
+        }
+    }
 
     private val C = { id: Int -> Ui.col(this, id) }
     private fun dp(v: Float) = Ui.dp(this, v)
@@ -77,6 +98,8 @@ class ConversationActivity : AppCompatActivity() {
     private var userBubbleAdded = false              // this turn's question bubble is in place
     private var pendingCard: LinearLayout? = null    // assistant bubble being built this turn
     private var seededCount = 0                       // #messages last rendered, to detect background turns
+    private var seededScale = 1f                      // cfg.chatTextScale baked into the bubbles at seed(); a change in Settings → reseed
+    private var lastBubbleTs = 0L                     // ts of the last bubble in `list` (seed + live), drives the time dividers
     private var pendingText: TextView? = null        // its answer TextView (null while "thinking")
     private var pendingUserImage: String? = null     // this turn's captured photo path (vision), from the broadcast
     private val thinkingAnims = ArrayList<ValueAnimator>()
@@ -290,6 +313,16 @@ class ConversationActivity : AppCompatActivity() {
         setContentView(root)
         seed()
         if (!cfg.isConfigured) openSettings()   // first run: send them to setup
+        // Sweep cacheDir for vision JPEGs no thread references any more (cancelled turns, failed sends —
+        // Conversation.clear only removes a thread's own). Config isn't reachable from Conversation.kt, so
+        // the per-thread active photos are gathered here and passed as the keep-set. Disk IO → off main.
+        Thread {
+            val keep = HashSet<String>()
+            Conversation.list(this).forEach { c -> cfg.activeImage(c.key)?.let { keep.add(it) } }
+            cfg.activeImage(cfg.sessionKey)?.let { keep.add(it) }   // the live thread may not be indexed yet
+            val n = Conversation.pruneOrphanImages(this, keep)
+            if (n > 0) Log.i(TAG, "pruned $n orphaned vision photo(s)")
+        }.start()
     }
 
     private fun openSettings() = startActivity(Intent(this, MainActivity::class.java))
@@ -311,21 +344,33 @@ class ConversationActivity : AppCompatActivity() {
         }
     }
 
+    /**
+     * The one place the divider rule lives: add a [timeDivider] before a bubble stamped `ts` when it's
+     * the first in the list or more than [DIVIDER_GAP_MS] after the previous one, then remember `ts`.
+     * Used by seed() (stored timestamps) and by the live path (now), so a long pause mid-session gets
+     * its label immediately rather than on the next reseed. Unstamped (ts ≤ 0) bubbles are ignored.
+     */
+    private fun maybeAddDivider(ts: Long) {
+        if (ts <= 0) return
+        if (lastBubbleTs == 0L || ts - lastBubbleTs > DIVIDER_GAP_MS) list.addView(timeDivider(ts))
+        lastBubbleTs = ts
+    }
+
     // ---- seeding from the persisted thread ----
     private fun seed() {
         list.removeAllViews()
         val msgs = Conversation.all(this, cfg.sessionKey)
         seededCount = msgs.size
-        var prevTs = 0L
+        seededScale = cfg.chatTextScale
+        lastBubbleTs = 0L
         for (m in msgs) {
-            if (m.time > 0 && (prevTs == 0L || m.time - prevTs > 15 * 60 * 1000L)) list.addView(timeDivider(m.time))
-            prevTs = m.time
             if (m.role == Conversation.ASSISTANT) {
+                maybeAddDivider(m.time)
                 val card = newAssistantCard()
                 m.image?.let { assistantImageView(it) }?.let { card.addView(it) }   // inbound image
                 if (m.text.isNotBlank()) card.addView(answerText(m.text))
             } else {
-                addUserBubble(m.text, m.image)
+                addUserBubble(m.text, m.image, m.time)   // adds its own divider
             }
         }
         hintView = null
@@ -440,6 +485,7 @@ class ConversationActivity : AppCompatActivity() {
     private fun finishTurn() {
         cancelThinking()
         turnActive = false; pendingCard = null; pendingText = null
+        lastBubbleTs = System.currentTimeMillis()   // the answer bubble is the newest; matches the ts the store just gave it
         refreshImageChip()   // a foreground vision turn just set the active photo
     }
 
@@ -471,7 +517,8 @@ class ConversationActivity : AppCompatActivity() {
     }
 
     // ---- bubbles ----
-    private fun addUserBubble(text: String, image: String? = null) {
+    /** `ts` = the message's stored timestamp when seeding; defaults to now for a live turn. */
+    private fun addUserBubble(text: String, image: String? = null, ts: Long = System.currentTimeMillis()) {
         val tv = if (text.isBlank()) null else TextView(this).apply {
             this.text = text; typeface = Ui.figtree(this@ConversationActivity)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f * cfg.chatTextScale); setTextColor(C(R.color.oc_transcript))
@@ -484,7 +531,9 @@ class ConversationActivity : AppCompatActivity() {
             gravity = Gravity.END; topMargin = dp(8f); bottomMargin = dp(2f); leftMargin = dp(40f)
         }
         val photo = image?.let { userImageView(it) }
-        if (photo == null) { if (tv != null) list.addView(tv, lp); return }
+        if (tv == null && photo == null) return   // nothing to show (photo file gone, no text) → no divider either
+        maybeAddDivider(ts)
+        if (photo == null) { tv?.let { list.addView(it, lp) }; return }
         // Photo (vision turn) above the transcript, both right-aligned in a column.
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.END }
         col.addView(photo)
@@ -496,7 +545,7 @@ class ConversationActivity : AppCompatActivity() {
 
     /** A framed, tap-to-enlarge thumbnail for a local image path (null if the file is gone). */
     private fun userImageView(path: String): ImageView? {
-        val bmp = decodeDownscaled(path, 1024) ?: return null
+        val bmp = thumbFor(path) ?: return null
         return ImageView(this).apply {
             setImageBitmap(bmp)
             adjustViewBounds = true; scaleType = ImageView.ScaleType.FIT_CENTER
@@ -509,7 +558,7 @@ class ConversationActivity : AppCompatActivity() {
 
     /** Framed, tap-to-enlarge image for an assistant bubble (inbound image); null if the file is gone. */
     private fun assistantImageView(path: String): ImageView? {
-        val bmp = decodeDownscaled(path, 1024) ?: return null
+        val bmp = thumbFor(path) ?: return null
         return ImageView(this).apply {
             setImageBitmap(bmp)
             adjustViewBounds = true; scaleType = ImageView.ScaleType.FIT_CENTER
@@ -522,7 +571,7 @@ class ConversationActivity : AppCompatActivity() {
     private fun refreshImageChip() {
         val path = cfg.activeImage(cfg.sessionKey)?.takeIf { java.io.File(it).exists() }
         if (path == null) { imageChip.visibility = View.GONE; return }
-        imageChipThumb.setImageBitmap(decodeDownscaled(path, 256))
+        imageChipThumb.setImageBitmap(thumbFor(path))   // same cached bubble thumb (the chip is 30dp; no second decode)
         imageChip.visibility = View.VISIBLE
     }
 
@@ -533,13 +582,28 @@ class ConversationActivity : AppCompatActivity() {
         Toast.makeText(this, "Photo cleared from context", Toast.LENGTH_SHORT).show()
     }
 
-    /** Decode a bitmap downscaled to ~maxDim to keep chat memory bounded. */
-    private fun decodeDownscaled(path: String, maxDim: Int): android.graphics.Bitmap? {
+    /**
+     * The bubble thumbnail for a local image path, from [thumbCache] or decoded on a miss; null if the
+     * file is missing/unreadable. Decoded to at most [bubbleMaxWidth] px on the long side (the widest a
+     * bubble can render it anyway) via inSampleSize, and as RGB_565 — these are photos with no alpha, so
+     * half the bytes of ARGB_8888. A 1024px capture used to cost ~4 MB; this is ~300 KB on the R1.
+     * Tap-to-enlarge (Dialogs.image) decodes its own full-size copy and doesn't go through here.
+     */
+    private fun thumbFor(path: String): Bitmap? {
+        val f = java.io.File(path)
+        if (!f.exists()) return null
+        val key = "$path@${f.lastModified()}"
+        thumbCache.get(key)?.let { return it }
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeFile(path, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null   // not an image / truncated file
         var s = 1
-        while (maxOf(bounds.outWidth, bounds.outHeight) / s > maxDim) s *= 2
-        return BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = s })
+        while (maxOf(bounds.outWidth, bounds.outHeight) / s > bubbleMaxWidth) s *= 2
+        val bmp = BitmapFactory.decodeFile(path, BitmapFactory.Options().apply {
+            inSampleSize = s; inPreferredConfig = Bitmap.Config.RGB_565
+        }) ?: return null
+        thumbCache.put(key, bmp)
+        return bmp
     }
 
     private fun newAssistantCard(): LinearLayout {
@@ -711,6 +775,7 @@ class ConversationActivity : AppCompatActivity() {
             "Delete") {
             val wasActive = c.key == cfg.sessionKey
             Conversation.clear(this, c.key)
+            cfg.setActiveImage(c.key, null)   // the thread's photo pref would otherwise outlive it (and its file)
             if (wasActive) newChat() else Toast.makeText(this, "Deleted", Toast.LENGTH_SHORT).show()
         }
     }
@@ -768,7 +833,9 @@ class ConversationActivity : AppCompatActivity() {
         updateMuteIcon()                 // reflect the setting if it changed elsewhere
         // Catch up on any turns that completed while this page was backgrounded (done via the panel) —
         // those miss the live THINKING broadcast, so re-seed from the store when the thread has grown.
-        if (!turnActive && Conversation.all(this, cfg.sessionKey).size != seededCount) seed()
+        // Also re-seed when the chat text size was changed in Settings: bubbles bake the scale in at
+        // creation, so the only way to apply it to existing ones is to rebuild them.
+        if (!turnActive && (Conversation.all(this, cfg.sessionKey).size != seededCount || cfg.chatTextScale != seededScale)) seed()
         refreshImageChip()   // a vision turn (via the panel) may have set/updated the active photo
     }
 

@@ -17,7 +17,8 @@ class GatewayClient(private val cfg: Config) {
     // No overall call timeout for streaming; abort only if the stream stalls for readTimeout.
     // readTimeout is the max gap between bytes — during a long tool-using task NO bytes flow until
     // the agent emits its first token, so this caps how long that first-token wait may be (5 min).
-    private val streamHttp = OkHttpClient.Builder()
+    // Derived from the shared root (same dispatcher/pool as STT/TTS); timeouts are ours alone.
+    private val streamHttp: OkHttpClient = Net.base.newBuilder()
         .callTimeout(0, TimeUnit.SECONDS)
         .readTimeout(300, TimeUnit.SECONDS)
         .build()

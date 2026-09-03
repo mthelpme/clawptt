@@ -1,30 +1,27 @@
 package com.clawptt
 
 import android.content.Context
+import android.content.SharedPreferences
+import android.util.Log
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import java.security.KeyStore
 
 /**
  * Encrypted, on-device settings. Secrets (gateway token, API keys) never leave the device
  * and are stored via EncryptedSharedPreferences.
+ *
+ * The backing [SharedPreferences] is opened ONCE per process (see [openPrefs]) and shared by every
+ * `Config(ctx)` instance — the constructor is cheap and never throws. Opening it is the only step
+ * that can fail (KeyStore / Tink), and a failure there used to crash every entry point, including
+ * the Settings screen that could have fixed it; now it self-heals.
  */
 class Config(context: Context) {
 
     enum class SttMode { VOSK, GATEWAY, OPENAI_WHISPER, SPEECH_RECOGNIZER, VENICE }
     enum class TtsMode { SYSTEM, ELEVENLABS, KOKORO, VENICE }
 
-    private val prefs = run {
-        val key = MasterKey.Builder(context)
-            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-            .build()
-        EncryptedSharedPreferences.create(
-            context,
-            "clawptt_secure_prefs",
-            key,
-            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
-        )
-    }
+    private val prefs: SharedPreferences = sharedPrefs ?: openPrefs(context.applicationContext)
 
     // Gateway (OpenClaw, behind Tailscale Serve): base URL like https://host.tailnet.ts.net
     var baseUrl: String
@@ -219,6 +216,65 @@ class Config(context: Context) {
         prefs.edit().apply { if (path.isNullOrBlank()) remove("activeImg_$key") else putString("activeImg_$key", path) }.apply()
 
     companion object {
+        private const val TAG = "ClawPTT"
+        private const val PREFS_NAME = "clawptt_secure_prefs"
+
+        /** The process-wide prefs instance; null until the first `Config(ctx)` opens it. */
+        @Volatile private var sharedPrefs: SharedPreferences? = null
+
+        private fun createEncrypted(ctx: Context): SharedPreferences {
+            val key = MasterKey.Builder(ctx)
+                .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                .build()
+            return EncryptedSharedPreferences.create(
+                ctx,
+                PREFS_NAME,
+                key,
+                EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+            )
+        }
+
+        /**
+         * Open (once) the encrypted prefs, healing the two ways it breaks:
+         *  1. The AndroidKeyStore master key was invalidated/rotated (factory-reset restore, a
+         *     security-settings change, a bad Keymaster update) or the Tink keyset in the prefs file
+         *     is corrupt → `AEADBadTagException` / `KeyStoreException` / `GeneralSecurityException`.
+         *     Nothing in the file is recoverable at that point, so we wipe the file *and* the master
+         *     key alias and create a fresh, empty store. The user re-enters their settings — far
+         *     better than an app that crashes on every launch with no way in.
+         *  2. If even the fresh create fails (KeyStore itself is unusable on this build), fall back to
+         *     PLAIN `SharedPreferences` under a different name so the app still runs. Secrets (gateway
+         *     token, API keys) are then stored UNENCRYPTED in app-private storage — a last resort,
+         *     logged loudly; it's still app-private (MODE_PRIVATE) but not at rest-encrypted.
+         * `@Synchronized` (on the companion) so concurrent first-callers — the accessibility service
+         * and an activity both constructing `Config` at boot — don't race to create two instances or
+         * wipe the store twice.
+         */
+        @Synchronized
+        private fun openPrefs(ctx: Context): SharedPreferences {
+            sharedPrefs?.let { return it }
+            val p = try {
+                createEncrypted(ctx)
+            } catch (e: Exception) {
+                Log.w(TAG, "secure prefs unreadable, resetting", e)
+                runCatching { ctx.deleteSharedPreferences(PREFS_NAME) }
+                    .onFailure { Log.w(TAG, "could not delete $PREFS_NAME", it) }
+                runCatching {
+                    KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+                        .deleteEntry(MasterKey.DEFAULT_MASTER_KEY_ALIAS)
+                }.onFailure { Log.w(TAG, "could not delete master key alias", it) }
+                try {
+                    createEncrypted(ctx)
+                } catch (e2: Exception) {
+                    Log.w(TAG, "secure prefs STILL unreadable after reset — falling back to unencrypted prefs", e2)
+                    ctx.getSharedPreferences("${PREFS_NAME}_plain", Context.MODE_PRIVATE)
+                }
+            }
+            sharedPrefs = p
+            return p
+        }
+
         /** Default system prompt — tuned for OpenClaw on the Rabbit R1: tiny screen, push-to-talk in,
          *  text-to-speech out, so replies must be short and speakable. Editable in Settings. */
         const val DEFAULT_SYSTEM_PROMPT =

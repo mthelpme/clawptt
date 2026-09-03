@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 import java.io.BufferedReader
@@ -36,6 +37,15 @@ import java.io.InputStreamReader
  * [readerAlive]) so the two paths never double-fire — and the phantom UP the framework delivers
  * for the wake press is harmlessly swallowed too. If root is unavailable (reader never comes up),
  * [onKeyEvent] falls back to driving PttService itself, i.e. the original screen-on-only behavior.
+ *
+ * [readerAlive] must therefore only be true when the evdev stream is *proven* up — never merely
+ * "spawned". A spawned `su` that is then denied (or never granted) still sits there until EOF, and
+ * if we flagged it alive for that window the framework path would swallow real presses while the
+ * root path delivered nothing: a dead button. So the flag flips on the first line read from the
+ * stream, and since `getevent` itself is silent until an event, the command echoes a `READY`
+ * sentinel first (after verifying the node exists) so the proof arrives immediately. Likewise the
+ * node is resolved by name and the reader is simply not started when it can't be — a wrong node
+ * keeps `getevent` happily streaming nothing forever, which would starve [onKeyEvent] the same way.
  */
 class PttAccessibilityService : AccessibilityService() {
 
@@ -58,6 +68,7 @@ class PttAccessibilityService : AccessibilityService() {
     @Volatile private var readerProc: Process? = null
     private var btnDown = false                   // evdev press state, for de-duping repeats
     private var receiverRegistered = false        // onServiceConnected can fire again; register once
+    private var warnedNoNode = false              // log the "button node not found" fallback once, not every retry
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -107,30 +118,57 @@ class PttAccessibilityService : AccessibilityService() {
 
     // --- Root getevent reader -------------------------------------------------------------------
 
-    /** Watchdog loop: keep a `getevent` stream on the button's evdev node alive, respawning if it dies. */
+    /**
+     * Watchdog loop: keep a `getevent` stream on the button's evdev node alive, respawning if it dies.
+     * Retries back off exponentially (1s, 2s, 4s … capped at 30s) so a no-root device isn't spawning
+     * `su` — and possibly re-raising the Magisk prompt — every second for the life of the service;
+     * the delay resets to 1s after any session that actually produced data, so a reader that ran for
+     * hours and then died comes back promptly.
+     */
     private fun startButtonReader() {
         if (readerRun) return
         readerRun = true
         readerThread = Thread {
+            var delay = RETRY_MIN_MS
             while (readerRun) {
-                runReaderOnce()
-                if (readerRun) runCatching { Thread.sleep(1000L) }   // su denied / node gone → back off, retry
+                val gotData = runReaderOnce()
+                if (!readerRun) break
+                if (gotData) delay = RETRY_MIN_MS
+                runCatching { Thread.sleep(delay) }   // su denied / node gone → back off, retry
+                delay = (delay * 2).coerceAtMost(RETRY_MAX_MS)
             }
         }.apply { isDaemon = true; name = "ptt-button-reader"; start() }
     }
 
-    /** One `su -c getevent` session: streams the node until it ends (or the service stops). */
-    private fun runReaderOnce() {
-        val node = resolveButtonNode()
+    /**
+     * One `su -c getevent` session: streams the node until it ends (or the service stops).
+     * Returns true if the stream proved itself up (the READY sentinel was read, i.e. root was granted
+     * and the node opened), which the watchdog uses to reset its backoff. Returns false straight
+     * away — without spawning anything — when the button node can't be resolved, leaving
+     * [onKeyEvent] in charge.
+     */
+    private fun runReaderOnce(): Boolean {
+        val node = resolveButtonNode() ?: return false
         var proc: Process? = null
+        var sawReady = false
         try {
-            proc = Runtime.getRuntime().exec(arrayOf("su", "-c", "getevent -l $node"))
+            // `getevent` prints nothing until an event, so we can't use its first line as proof of
+            // life — a lock-screen press would then be handled by BOTH paths (framework, because
+            // readerAlive was still false; evdev, because that very line flips it). The shell echoes
+            // READY first, after `test -c` confirms the node is a real character device; a denied su
+            // never gets that far, and a vanished node ends the session at once instead of "alive
+            // but silent". Only the sentinel flips [readerAlive] — stderr is merged into this stream,
+            // so a denied su's "Permission denied" line must not count as proof of life.
+            proc = Root.stream("test -c $node && echo READY && exec getevent -l $node") ?: return false
             readerProc = proc
             btnDown = false
-            readerAlive = true
             val reader = BufferedReader(InputStreamReader(proc.inputStream))
             while (readerRun) {
                 val line = reader.readLine() ?: break
+                if (!sawReady) {
+                    if (line.trim() == "READY") { sawReady = true; readerAlive = true }
+                    continue   // nothing before READY is a button event
+                }
                 if (!line.contains("KEY_POWER")) continue   // scancode 116 = the side button
                 val t = line.trimEnd()
                 when {
@@ -146,26 +184,32 @@ class PttAccessibilityService : AccessibilityService() {
             if (readerProc === proc) readerProc = null
             runCatching { proc?.destroy() }
         }
+        return sawReady
     }
 
     /**
      * Resolve the side button's evdev node (the mtk-kpd keypad) by name, so we don't hard-code a
-     * number that can shuffle across boots. Falls back to event0 (its current handler).
+     * number that can shuffle across boots. Returns null — and the reader is NOT started — when it
+     * can't be found (no root, or a device without the mtk-kpd keypad, e.g. a future non-R1 port).
+     * There is deliberately no guessed fallback: `getevent` on the wrong node streams nothing while
+     * looking alive, which would starve the framework path and kill the button entirely.
      */
-    private fun resolveButtonNode(): String = runCatching {
-        val p = Runtime.getRuntime().exec(arrayOf("su", "-c", "cat /proc/bus/input/devices"))
-        // This runs on every reader respawn (the 1s retry loop), so reap the process and close its
-        // pipes each time — otherwise a denied/slow su leaks a zombie + three fds per iteration.
-        val text = try {
-            p.inputStream.bufferedReader().use { it.readText() }
-        } finally {
-            runCatching { p.waitFor() }
-            p.destroy()
-        }
-        val block = text.split("\n\n").firstOrNull { it.contains("Name=\"mtk-kpd\"") }
+    private fun resolveButtonNode(): String? {
+        // One-shot read through Root so a denied/slow su is reaped (with a timeout) rather than
+        // leaking a zombie + three fds on every watchdog retry.
+        val text = Root.readAll("cat /proc/bus/input/devices")
+        val block = text?.split("\n\n")?.firstOrNull { it.contains("Name=\"mtk-kpd\"") }
         val handler = block?.let { Regex("event\\d+").find(it)?.value }
-        if (handler != null) "/dev/input/$handler" else "/dev/input/event0"
-    }.getOrDefault("/dev/input/event0")
+        if (handler == null) {
+            if (!warnedNoNode) {
+                warnedNoNode = true
+                Log.w(TAG, if (text == null) "no root: side-button evdev reader disabled, framework key path only"
+                           else "mtk-kpd not in /proc/bus/input/devices: evdev reader disabled, framework key path only")
+            }
+            return null
+        }
+        return "/dev/input/$handler"
+    }
 
     private fun stopButtonReader() {
         readerRun = false
@@ -186,6 +230,10 @@ class PttAccessibilityService : AccessibilityService() {
     }
 
     companion object {
+        private const val TAG = "ClawPTT"
+        private const val RETRY_MIN_MS = 1000L
+        private const val RETRY_MAX_MS = 30_000L
+
         @Volatile private var instance: PttAccessibilityService? = null
 
         /** Lock the screen (triple-click PTT). Uses the accessibility global action — no device admin. */

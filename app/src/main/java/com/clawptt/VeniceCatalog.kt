@@ -18,7 +18,8 @@ object VeniceCatalog {
     @Volatile private var cache: List<Model>? = null
     @Volatile private var cacheKey: String = ""
 
-    private val http = OkHttpClient.Builder()
+    // Shares the app-wide dispatcher/pool via [Net.base]; the short timeouts here are ours alone.
+    private val http: OkHttpClient = Net.base.newBuilder()
         .connectTimeout(15, TimeUnit.SECONDS).callTimeout(25, TimeUnit.SECONDS).build()
     private val main = Handler(Looper.getMainLooper())
 

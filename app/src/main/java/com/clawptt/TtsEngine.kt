@@ -32,8 +32,8 @@ class TtsEngine(private val ctx: Context, private val cfg: Config) {
     @Volatile private var track: AudioTrack? = null
     // Generous timeouts: on cellular we download the WHOLE clip (Venice streaming:false holds the
     // connection during generation), so 30s was too short for long replies. callTimeout caps a
-    // truly stuck request.
-    private val http = OkHttpClient.Builder()
+    // truly stuck request. Derived from the shared root [Net.base] (one dispatcher/pool app-wide).
+    private val http: OkHttpClient = Net.base.newBuilder()
         .connectTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
         .readTimeout(120, java.util.concurrent.TimeUnit.SECONDS)
         .callTimeout(180, java.util.concurrent.TimeUnit.SECONDS)

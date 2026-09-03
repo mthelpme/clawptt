@@ -28,9 +28,9 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.SwitchCompat
 import androidx.core.app.ActivityCompat
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
+import java.util.concurrent.TimeUnit
 import java.util.zip.ZipInputStream
 
 /** Carded openclaw settings. Sage = STT/input, terracotta = TTS/output. */
@@ -45,7 +45,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var content: LinearLayout
     private lateinit var connDot: View
     private lateinit var connText: TextView
+    private var connHost: String? = null      // baseUrl the header label was last built for (null = never)
     private var voskStatus: String = ""
+
+    // Haptics.available() shells out to `su` (root prompt on first use) and caches the answer. Calling
+    // it from render() ← onResume froze the UI thread on the very first Settings open. So the probe
+    // runs once on a background thread from onCreate; until it lands, deviceHasVibrator() answers
+    // from the framework alone (the toggle simply stays hidden a moment longer on the R1).
+    @Volatile private var hapticsProbed = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -69,18 +76,28 @@ class MainActivity : AppCompatActivity() {
         scroll = ScrollView(this).apply { addView(content); isVerticalScrollBarEnabled = true }
         root.addView(scroll, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         setContentView(root)
+        // Warm the sysfs-vibrator probe off-thread (see hapticsProbed), then re-render once known so
+        // the "Haptic feedback" toggle appears without ever blocking the first paint on a root prompt.
+        Thread {
+            Haptics.available()
+            hapticsProbed = true
+            runOnUiThread { if (!isFinishing) render() }
+        }.start()
         render()
     }
 
     override fun onResume() { super.onResume(); render() }
 
+    /** Never blocks: consults the cached root probe only once the onCreate thread has completed it. */
     private fun deviceHasVibrator(): Boolean {
         val fw = runCatching {
             val v = if (Build.VERSION.SDK_INT >= 31) getSystemService(VibratorManager::class.java)?.defaultVibrator
             else @Suppress("DEPRECATION") getSystemService(Vibrator::class.java)
             v?.hasVibrator() == true
         }.getOrDefault(false)
-        return fw || Haptics.available()   // R1: framework vibrator absent, but the root sysfs node works
+        // R1: framework vibrator absent, but the root sysfs node works. Unknown yet → treat as absent
+        // (hide the toggle) rather than call Haptics.available() and stall the main thread on `su`.
+        return fw || (hapticsProbed && Haptics.available())
     }
 
     /** The R1 wheel (remapped to VOLUME_UP/DOWN) scrolls the settings list, honoring natural scrolling. */
@@ -117,7 +134,7 @@ class MainActivity : AppCompatActivity() {
             typeface = Ui.figtreeSemibold(this@MainActivity); setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
             setTextColor(C(R.color.oc_text_tertiary))
             maxLines = 1; ellipsize = android.text.TextUtils.TruncateAt.END
-            text = if (cfg.baseUrl.isBlank()) "Not configured" else host(cfg.baseUrl)
+            // text is filled by refreshHostLabel() from render(), so it tracks host edits live
         }
         cr.addView(connDot, LinearLayout.LayoutParams(dp(9f), dp(9f)).apply { rightMargin = dp(7f) })
         cr.addView(connText)
@@ -136,8 +153,21 @@ class MainActivity : AppCompatActivity() {
         return row
     }
 
+    /**
+     * Header host label. Rebuilt only when cfg.baseUrl differs from what it was last built for, so
+     * editing the host updates it immediately (and resets the dot — the old Connected/Offline verdict
+     * no longer applies) while an unrelated re-render (toggle, onResume) keeps a Test result on screen.
+     */
+    private fun refreshHostLabel() {
+        if (connHost == cfg.baseUrl) return
+        connHost = cfg.baseUrl
+        connText.text = if (cfg.baseUrl.isBlank()) "Not configured" else host(cfg.baseUrl)
+        connDot.background = Ui.pill(C(R.color.oc_text_quaternary))
+    }
+
     // ---------- render body ----------
     private fun render() {
+        refreshHostLabel()
         content.removeAllViews()
 
         sectionHeader("Gateway")
@@ -545,14 +575,22 @@ class MainActivity : AppCompatActivity() {
             val tint = ColorStateList.valueOf(C(R.color.oc_accent))
             progressTintList = tint; thumbTintList = tint
             setPadding(0, dp(12f), 0, dp(2f))
+            // onProgressChanged fires per pixel of drag; onChange persists (encrypt + apply()) so it
+            // must NOT run there. Track the live value on the label only and commit once the finger
+            // lifts. Keyboard/D-pad nudges also bracket their change with start/stopTrackingTouch, so
+            // they commit too. Nothing sets `progress` programmatically after the listener attaches,
+            // so the !fromUser branch has nothing to persist — label only.
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                var pending: Float? = null   // user-dragged value not yet written to cfg
                 override fun onProgressChanged(sb: SeekBar, p: Int, fromUser: Boolean) {
                     val v = min + p * step
                     value.text = fmt(v)
-                    if (fromUser) onChange(v)
+                    if (fromUser) pending = v
                 }
                 override fun onStartTrackingTouch(sb: SeekBar) {}
-                override fun onStopTrackingTouch(sb: SeekBar) {}
+                override fun onStopTrackingTouch(sb: SeekBar) {
+                    pending?.let { onChange(it) }; pending = null   // a tap-in-place changes nothing → no write
+                }
             })
         }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(4f) })
         return card
@@ -616,6 +654,7 @@ class MainActivity : AppCompatActivity() {
 
     /** Probes the gateway with GET /v1/models (auth + reachability) — no chat turn is posted into the session. */
     private fun testConnection() {
+        connHost = cfg.baseUrl   // the verdict below is for this host; don't let render() overwrite it
         connText.text = "Testing…"; connDot.background = Ui.pill(C(R.color.oc_text_quaternary))
         ensurePermissions()
         GatewayCatalog.clear()   // force a real fetch rather than answering from the cache
@@ -651,12 +690,24 @@ class MainActivity : AppCompatActivity() {
         startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=$pkg")))
     }.getOrElse { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://f-droid.org/packages/$pkg"))) }
 
+    /**
+     * Fetches + unzips the Vosk model into a sibling staging dir (`vosk-model.tmp`), verifies it, and
+     * only THEN swaps it over the live dir. Previously the live dir was wiped before the network call,
+     * so a failed re-download (offline, HTTP 5xx, mid-zip drop) left the user with no model at all.
+     * Now any failure just discards the staging dir and the existing model keeps working.
+     */
     private fun downloadVosk() {
         voskStatus = "Downloading"; render()
         Thread {
+            val dir = SttEngine.modelDir(this)
+            val tmp = File(dir.parentFile, dir.name + ".tmp")
+            var swapped = false   // true once the old dir is gone — a failure past here can't be rolled back
             try {
-                val dir = SttEngine.modelDir(this); dir.deleteRecursively(); dir.mkdirs()
-                OkHttpClient().newCall(Request.Builder().url("https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip").build())
+                tmp.deleteRecursively(); tmp.mkdirs()
+                // ~40 MB zip: the old bare OkHttpClient() had 10s defaults, which a cellular stall could
+                // trip mid-stream. Long read timeout (gap between bytes), shared dispatcher/pool via Net.
+                val http = Net.base.newBuilder().readTimeout(120, TimeUnit.SECONDS).build()
+                http.newCall(Request.Builder().url("https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip").build())
                     .execute().use { resp ->
                         if (!resp.isSuccessful) throw RuntimeException("HTTP ${resp.code}")
                         ZipInputStream(resp.body!!.byteStream()).use { zip ->
@@ -664,15 +715,32 @@ class MainActivity : AppCompatActivity() {
                             while (e != null) {
                                 val rel = e.name.substringAfter('/')
                                 if (rel.isNotEmpty()) {
-                                    val out = File(dir, rel)
+                                    val out = File(tmp, rel)
                                     if (e.isDirectory) out.mkdirs() else { out.parentFile?.mkdirs(); out.outputStream().use { zip.copyTo(it) } }
                                 }
                                 zip.closeEntry(); e = zip.nextEntry
                             }
                         }
                     }
+                // Same readiness check SttEngine uses on the live dir — a truncated zip won't pass it.
+                if (!SttEngine.isVoskModelReady(tmp)) throw RuntimeException("archive incomplete (no conf/model.conf)")
+                dir.deleteRecursively(); swapped = true
+                // Same filesystem (both under filesDir) so rename is an atomic dir swap; copy+delete as a
+                // fallback for the odd filesystem that refuses to rename a non-empty directory.
+                if (!tmp.renameTo(dir)) { tmp.copyRecursively(dir, overwrite = true); tmp.deleteRecursively() }
                 voskStatus = ""; runOnUiThread { render() }
-            } catch (e: Exception) { voskStatus = "Missing"; runOnUiThread { render() } }
+            } catch (e: Exception) {
+                tmp.deleteRecursively()
+                if (swapped) dir.deleteRecursively()   // half-copied fallback — don't leave a broken model behind
+                voskStatus = "Missing"
+                runOnUiThread {
+                    if (isFinishing) return@runOnUiThread
+                    // The chip only reads "Missing" when no model exists; when the old one survived the
+                    // card still shows Ready, so say explicitly that the refresh didn't happen.
+                    Toast.makeText(this, "Vosk download failed: ${e.message ?: e.javaClass.simpleName}", Toast.LENGTH_LONG).show()
+                    render()
+                }
+            }
         }.start()
     }
 }

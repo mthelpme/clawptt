@@ -26,7 +26,9 @@ class SttEngine(private val ctx: Context, private val cfg: Config) {
     companion object {
         const val SAMPLE_RATE = 16000
         fun modelDir(ctx: Context) = File(ctx.filesDir, "vosk-model")
-        fun isVoskModelReady(ctx: Context) = File(modelDir(ctx), "conf/model.conf").exists()
+        fun isVoskModelReady(ctx: Context) = isVoskModelReady(modelDir(ctx))
+        /** Same readiness check against an arbitrary dir — used to verify a fresh download's staging dir. */
+        fun isVoskModelReady(dir: File) = File(dir, "conf/model.conf").exists()
     }
 
     @Volatile private var recording = false
@@ -65,7 +67,8 @@ class SttEngine(private val ctx: Context, private val cfg: Config) {
     // Explicit generous timeouts. Only setting callTimeout left OkHttp's 10s default read/write
     // timeouts in force, which is too short for self-hosted Whisper over cellular (slow audio
     // upload + slow response) — that caused a SocketTimeout "timeout" ~10s in on mobile data.
-    private val http = OkHttpClient.Builder()
+    // Derived from the shared root [Net.base] (one dispatcher/pool app-wide); timeouts stay ours.
+    private val http: OkHttpClient = Net.base.newBuilder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .writeTimeout(60, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
