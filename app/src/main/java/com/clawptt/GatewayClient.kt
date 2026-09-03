@@ -14,11 +14,6 @@ import java.util.concurrent.TimeUnit
  */
 class GatewayClient(private val cfg: Config) {
 
-    private val http = OkHttpClient.Builder()
-        .callTimeout(120, TimeUnit.SECONDS)
-        .readTimeout(120, TimeUnit.SECONDS)
-        .build()
-
     // No overall call timeout for streaming; abort only if the stream stalls for readTimeout.
     // readTimeout is the max gap between bytes — during a long tool-using task NO bytes flow until
     // the agent emits its first token, so this caps how long that first-token wait may be (5 min).
@@ -98,14 +93,18 @@ class GatewayClient(private val cfg: Config) {
                         val data = line.removePrefix("data:").trim()
                         if (data == "[DONE]") { stop = "[DONE]"; return@stream }
                         if (data.isEmpty()) return@forEach
-                        val choice = runCatching {
-                            JSONObject(data).getJSONArray("choices").getJSONObject(0)
-                        }.getOrNull() ?: return@forEach
+                        val obj = runCatching { JSONObject(data) }.getOrNull() ?: return@forEach
+                        // A mid-stream {"error":{...}} event: surface it to the caller instead of
+                        // silently ending with whatever partial text (often "") we have.
+                        obj.optJSONObject("error")?.let { throw RuntimeException(it.optString("message", "gateway error")) }
+                        val choice = runCatching { obj.getJSONArray("choices").getJSONObject(0) }.getOrNull() ?: return@forEach
                         val deltaObj = choice.optJSONObject("delta")
                         // Tool activity: if the gateway surfaces agent tool_calls over the stream,
                         // report each function name so the UI can show "running <tool>…". (Agents that
                         // run tools purely server-side may never emit these — the UI degrades to a timer.)
+                        // Counts as activity so the quiet-cancel watchdog doesn't cut a stream mid-tool.
                         deltaObj?.optJSONArray("tool_calls")?.let { tcs ->
+                            lastActivity.set(System.currentTimeMillis())
                             for (i in 0 until tcs.length()) {
                                 val name = tcs.getJSONObject(i).optJSONObject("function")?.optString("name").orEmpty()
                                 if (name.isNotEmpty()) onStatus(name)
@@ -143,39 +142,5 @@ class GatewayClient(private val cfg: Config) {
         private const val QUIET_MS = 2000L          // silence after a full sentence = reply done
         private const val IDLE_HARD_CAP_MS = 7000L  // backstop when the reply lacks terminal punctuation
         private val TERMINALS = charArrayOf('.', '!', '?', '…', '"', '”', ')', ']', '’')
-    }
-
-    /** Sends the user transcript, returns the assistant's reply text. Blocking; call off main thread. */
-    fun chat(userText: String): String {
-        android.util.Log.i("ClawPTT", "chat POST (session=${cfg.sessionKey}) text=\"${userText.take(60)}\"")
-        val body = JSONObject().apply {
-            put("model", cfg.model)
-            put("stream", false)
-            put("user", cfg.sessionKey)   // stable OpenClaw session -> one continuous conversation
-            put("messages", JSONArray().apply {
-                put(JSONObject().put("role", "system").put("content", cfg.systemPrompt))
-                put(JSONObject().put("role", "user").put("content", userText))
-            })
-        }
-        val builder = Request.Builder()
-            .url("${cfg.baseUrl}/v1/chat/completions")
-            .addHeader("Authorization", "Bearer ${cfg.token}")
-            .addHeader("Content-Type", "application/json")
-            .addHeader("x-openclaw-message-channel", CHANNEL)   // label the session as ClawPTT, not the default "openai"
-            .post(body.toString().toRequestBody("application/json".toMediaType()))
-        if (cfg.underlyingModel.isNotBlank()) builder.addHeader("x-openclaw-model", cfg.underlyingModel)
-        val req = builder.build()
-
-        val call = http.newCall(req); currentCall = call
-        call.execute().use { resp ->
-            val text = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) throw RuntimeException("chat HTTP ${resp.code}: ${text.take(300)}")
-            val json = JSONObject(text)
-            return json.getJSONArray("choices")
-                .getJSONObject(0)
-                .getJSONObject("message")
-                .getString("content")
-                .trim()
-        }
     }
 }

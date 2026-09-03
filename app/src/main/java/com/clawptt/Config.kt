@@ -49,14 +49,16 @@ class Config(context: Context) {
         // Anyone still on a superseded built-in default (never customized) is migrated to the current one.
         get() = prefs.getString("systemPrompt", DEFAULT_SYSTEM_PROMPT)!!
             .let { if (it.isBlank() || it in LEGACY_SYSTEM_PROMPTS) DEFAULT_SYSTEM_PROMPT else it }
-        set(v) = prefs.edit().putString("systemPrompt", v.ifBlank { DEFAULT_SYSTEM_PROMPT }).apply()
+        // Blank is stored as "" (= "use the built-in default") so a future default change reaches the user.
+        set(v) = prefs.edit().putString("systemPrompt", if (v.isBlank()) "" else v).apply()
 
+    // valueOf is guarded so a stored constant removed in an upgrade falls back instead of crashing.
     var sttMode: SttMode
-        get() = SttMode.valueOf(prefs.getString("sttMode", SttMode.VOSK.name)!!)
+        get() = runCatching { SttMode.valueOf(prefs.getString("sttMode", SttMode.VOSK.name)!!) }.getOrDefault(SttMode.VOSK)
         set(v) = prefs.edit().putString("sttMode", v.name).apply()
 
     var ttsMode: TtsMode
-        get() = TtsMode.valueOf(prefs.getString("ttsMode", TtsMode.SYSTEM.name)!!)
+        get() = runCatching { TtsMode.valueOf(prefs.getString("ttsMode", TtsMode.SYSTEM.name)!!) }.getOrDefault(TtsMode.SYSTEM)
         set(v) = prefs.edit().putString("ttsMode", v.name).apply()
 
     // Exact system TTS voice name (blank = engine default, i.e. whatever SherpaTTS is set to)
@@ -159,18 +161,6 @@ class Config(context: Context) {
     var speakAloud: Boolean
         get() = prefs.getBoolean("speakAloud", true)
         set(v) = prefs.edit().putBoolean("speakAloud", v).apply()
-
-    var ongoingNotification: Boolean
-        get() = prefs.getBoolean("ongoingNotification", true)
-        set(v) = prefs.edit().putBoolean("ongoingNotification", v).apply()
-
-    var autoReconnect: Boolean
-        get() = prefs.getBoolean("autoReconnect", true)
-        set(v) = prefs.edit().putBoolean("autoReconnect", v).apply()
-
-    var showOverLock: Boolean
-        get() = prefs.getBoolean("showOverLock", true)
-        set(v) = prefs.edit().putBoolean("showOverLock", v).apply()
 
     // Power saver: cut all radios (airplane) after the screen's off, restore on wake/PTT.
     var powerSaverEnabled: Boolean

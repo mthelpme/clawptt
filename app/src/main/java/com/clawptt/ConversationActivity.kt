@@ -2,6 +2,7 @@ package com.clawptt
 
 import android.animation.ValueAnimator
 import android.content.BroadcastReceiver
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -9,7 +10,12 @@ import android.content.res.ColorStateList
 import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.text.InputType
+import android.text.TextUtils
+import android.text.format.DateUtils
+import android.text.method.LinkMovementMethod
+import android.text.util.Linkify
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
@@ -27,6 +33,8 @@ import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.WindowCompat
+import java.text.SimpleDateFormat
 
 /**
  * Dedicated continuous-conversation page. Unlike the transient [PttActivity] panel, this screen
@@ -57,9 +65,10 @@ class ConversationActivity : AppCompatActivity() {
     private lateinit var volWrap: View            // the vertical volume column (shown/hidden by the ic_tune button)
     private val hideVol = Runnable { hideVolumeColumn() }   // auto-hide after a few idle seconds
     private lateinit var jumpBtn: View            // "jump to latest" FAB, shown when scrolled up
-    private var imageChip: LinearLayout? = null       // "Photo in context" chip (vision follow-ups)
-    private var imageChipThumb: ImageView? = null
+    private lateinit var imageChip: LinearLayout    // "Photo in context" chip (vision follow-ups)
+    private lateinit var imageChipThumb: ImageView
     private var currentPhase = ""
+    private val clearStatusLater = Runnable { if (!turnActive) clearStatus() }   // MSG flash auto-clear; a field so setStatus can cancel it
 
     private val bubbleMaxWidth by lazy { (resources.displayMetrics.widthPixels * 0.80f).toInt() }
 
@@ -104,10 +113,12 @@ class ConversationActivity : AppCompatActivity() {
         // reveals the clock and the next PTT press starts fresh at the listening panel.
         if (Build.VERSION.SDK_INT >= 27) { setShowWhenLocked(true); setTurnScreenOn(true) }
         // Dismiss when the screen locks (power/auto-sleep), so we don't sit on top of the lock screen.
-        registerReceiver(screenOffReceiver, IntentFilter(Intent.ACTION_SCREEN_OFF))
+        val off = IntentFilter(Intent.ACTION_SCREEN_OFF)
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(screenOffReceiver, off, Context.RECEIVER_NOT_EXPORTED)
+        else @Suppress("UnspecifiedRegisterReceiverFlag") registerReceiver(screenOffReceiver, off)
         window.statusBarColor = C(R.color.oc_bg)
         window.navigationBarColor = C(R.color.oc_bg)
-        androidx.core.view.WindowCompat.getInsetsController(window, window.decorView)
+        WindowCompat.getInsetsController(window, window.decorView)
             .isAppearanceLightStatusBars = false
 
         val root = LinearLayout(this).apply {
@@ -133,7 +144,7 @@ class ConversationActivity : AppCompatActivity() {
         header.addView(brand, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         header.addView(iconPillBtn(R.drawable.ic_threads) { pickConversations() },
             LinearLayout.LayoutParams(dp(40f), dp(34f)).apply { rightMargin = dp(8f) })
-        // Speak-aloud (mute) toggle — moved here from beside the message box; volume moved down by Send.
+        // Speak-aloud (mute) toggle, right of the threads button; the volume control sits by Send below.
         muteIcon = ImageView(this)
         header.addView(FrameLayout(this).apply {
             background = Ui.pillStroke(this@ConversationActivity, C(R.color.oc_stroke))
@@ -198,7 +209,7 @@ class ConversationActivity : AppCompatActivity() {
         statusLabel = TextView(this).apply {
             typeface = Ui.figtreeSemibold(this@ConversationActivity)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f); setTextColor(C(R.color.oc_text_tertiary))
-            ellipsize = android.text.TextUtils.TruncateAt.END; maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END; maxLines = 1
         }
         stopBtn = TextView(this).apply {
             text = "Stop"; gravity = Gravity.CENTER
@@ -241,7 +252,7 @@ class ConversationActivity : AppCompatActivity() {
             gravity = Gravity.START; leftMargin = dp(14f); rightMargin = dp(14f); bottomMargin = dp(4f)
         })
 
-        // ---- bottom input bar: text field · send · volume (mute toggle now lives in the header) ----
+        // ---- bottom input bar: text field · send · volume (the mute toggle is in the header) ----
         input = EditText(this).apply {
             background = Ui.card(this@ConversationActivity, C(R.color.oc_surface), 18f)
             setPadding(dp(15f), dp(9f), dp(15f), dp(9f))
@@ -285,13 +296,13 @@ class ConversationActivity : AppCompatActivity() {
 
     /** Show the jump-to-latest FAB only when there's content below the fold. */
     private fun updateJumpBtn() {
-        if (::jumpBtn.isInitialized) jumpBtn.visibility = if (scroll.canScrollVertically(1)) View.VISIBLE else View.GONE
+        jumpBtn.visibility = if (scroll.canScrollVertically(1)) View.VISIBLE else View.GONE
     }
 
     /** A centered, dim time label inserted between messages that are >15 min apart. */
     private fun timeDivider(ts: Long): View {
-        val fmt = if (android.text.format.DateUtils.isToday(ts)) "h:mm a" else "EEE, MMM d · h:mm a"
-        val s = java.text.SimpleDateFormat(fmt, java.util.Locale.getDefault()).format(java.util.Date(ts))
+        val fmt = if (DateUtils.isToday(ts)) "h:mm a" else "EEE, MMM d · h:mm a"
+        val s = SimpleDateFormat(fmt, java.util.Locale.getDefault()).format(java.util.Date(ts))
         return TextView(this).apply {
             text = s; gravity = Gravity.CENTER; typeface = Ui.figtree(this@ConversationActivity)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f); setTextColor(C(R.color.oc_text_secondary))
@@ -311,7 +322,7 @@ class ConversationActivity : AppCompatActivity() {
             prevTs = m.time
             if (m.role == Conversation.ASSISTANT) {
                 val card = newAssistantCard()
-                m.image?.let { assistantImageView(it) }?.let { card.addView(it) }   // inbound image (Phase 2b)
+                m.image?.let { assistantImageView(it) }?.let { card.addView(it) }   // inbound image
                 if (m.text.isNotBlank()) card.addView(answerText(m.text))
             } else {
                 addUserBubble(m.text, m.image)
@@ -337,7 +348,7 @@ class ConversationActivity : AppCompatActivity() {
     private var thinkStart = 0L
     private val thinkTick = object : Runnable {
         override fun run() {
-            val sec = (android.os.SystemClock.elapsedRealtime() - thinkStart) / 1000
+            val sec = (SystemClock.elapsedRealtime() - thinkStart) / 1000
             val label = when {
                 sec < 4  -> "Thinking…"
                 sec < 10 -> "Working…"
@@ -354,9 +365,9 @@ class ConversationActivity : AppCompatActivity() {
         currentPhase = phase
         if (phase != "THINKING") statusLabel.removeCallbacks(thinkTick)
         when (phase) {
-            "LISTENING" -> setStatus(C(R.color.oc_sage_light), if (body.isNotBlank()) "🎙  ${unquote(body)}" else "Listening…", stop = false)
+            "LISTENING" -> setStatus(C(R.color.oc_accent_light), if (body.isNotBlank()) "🎙  ${unquote(body)}" else "Listening…", stop = false)
             "THINKING" -> {
-                if (!turnActive) { turnActive = true; userBubbleAdded = false; clearPlaceholderIfAny(); thinkStart = android.os.SystemClock.elapsedRealtime() }
+                if (!turnActive) { turnActive = true; userBubbleAdded = false; clearPlaceholderIfAny(); thinkStart = SystemClock.elapsedRealtime() }
                 // The transcript arrives in `body` on THINKING (e.g. "“hello”"); add it once, above the answer.
                 ensureUserBubble(body)
                 if (userBubbleAdded && pendingCard == null) {
@@ -379,7 +390,7 @@ class ConversationActivity : AppCompatActivity() {
             "MSG" -> {
                 if (turnActive) { removePending(); turnActive = false }
                 if (status.isNotBlank()) setStatus(C(R.color.oc_accent_deep), status, stop = false)
-                statusRow.postDelayed({ if (!turnActive) clearStatus() }, 2200)
+                statusRow.postDelayed(clearStatusLater, 2200)
             }
         }
         scrollToBottom()
@@ -465,7 +476,7 @@ class ConversationActivity : AppCompatActivity() {
             this.text = text; typeface = Ui.figtree(this@ConversationActivity)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f * cfg.chatTextScale); setTextColor(C(R.color.oc_transcript))
             setLineSpacing(0f, 1.35f); maxWidth = bubbleMaxWidth
-            background = Ui.card(this@ConversationActivity, C(R.color.oc_sage_dark), 14f)
+            background = Ui.card(this@ConversationActivity, C(R.color.oc_accent_dark), 14f)
             setPadding(dp(14f), dp(11f), dp(14f), dp(11f))
             isLongClickable = true; setOnLongClickListener { editAndResend(text); true }   // fix a mis-heard question
         }
@@ -490,7 +501,7 @@ class ConversationActivity : AppCompatActivity() {
             setImageBitmap(bmp)
             adjustViewBounds = true; scaleType = ImageView.ScaleType.FIT_CENTER
             maxWidth = bubbleMaxWidth; maxHeight = dp(300f)
-            background = Ui.card(this@ConversationActivity, C(R.color.oc_sage_dark), 12f)
+            background = Ui.card(this@ConversationActivity, C(R.color.oc_accent_dark), 12f)
             val p = dp(3f); setPadding(p, p, p, p)
             setOnClickListener { Dialogs.image(this@ConversationActivity, path) }
         }
@@ -509,11 +520,10 @@ class ConversationActivity : AppCompatActivity() {
 
     /** Show/hide the "photo in context" chip for the current conversation's active vision photo. */
     private fun refreshImageChip() {
-        val chip = imageChip ?: return
         val path = cfg.activeImage(cfg.sessionKey)?.takeIf { java.io.File(it).exists() }
-        if (path == null) { chip.visibility = View.GONE; return }
-        imageChipThumb?.setImageBitmap(decodeDownscaled(path, 256))
-        chip.visibility = View.VISIBLE
+        if (path == null) { imageChip.visibility = View.GONE; return }
+        imageChipThumb.setImageBitmap(decodeDownscaled(path, 256))
+        imageChip.visibility = View.VISIBLE
     }
 
     /** Drop the active photo so follow-ups stop carrying it (without starting a new chat). */
@@ -559,12 +569,12 @@ class ConversationActivity : AppCompatActivity() {
     }
 
     private fun answerText(text: String) = TextView(this).apply {
-        autoLinkMask = android.text.util.Linkify.WEB_URLS   // detect URLs; re-applies on every setText (streaming)
+        autoLinkMask = Linkify.WEB_URLS   // detect URLs; re-applies on every setText (streaming)
         setLinkTextColor(C(R.color.oc_accent_light))
         this.text = text; typeface = Ui.figtree(this@ConversationActivity)
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f * cfg.chatTextScale); setTextColor(C(R.color.oc_text_bright))
         setLineSpacing(0f, 1.4f)
-        movementMethod = android.text.method.LinkMovementMethod.getInstance()   // makes links tappable
+        movementMethod = LinkMovementMethod.getInstance()   // makes links tappable
         isLongClickable = true
         setOnLongClickListener { showAnswerMenu(this.text.toString()); true }   // Copy / Play again
     }
@@ -574,7 +584,7 @@ class ConversationActivity : AppCompatActivity() {
         if (text.isBlank()) return
         Dialogs.menu(this, null, listOf(
             Dialogs.Item("Copy") {
-                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 cm.setPrimaryClip(android.content.ClipData.newPlainText("openclaw", text))
                 Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show()
             },
@@ -606,6 +616,7 @@ class ConversationActivity : AppCompatActivity() {
 
     // ---- status strip ----
     private fun setStatus(dot: Int, text: String, stop: Boolean) {
+        statusRow.removeCallbacks(clearStatusLater)   // a stale MSG auto-clear must not hide this newer status
         statusRow.visibility = View.VISIBLE
         statusDot.background = Ui.pill(dot)
         statusLabel.text = text
@@ -712,7 +723,6 @@ class ConversationActivity : AppCompatActivity() {
         isClickable = true; setOnClickListener { onClick() }
     }
 
-
     /** Toggle the media-volume slider (the R1 wheel scrolls in-app, so this is the manual control). */
     private fun toggleVolume() {
         if (volWrap.visibility == View.GONE) {
@@ -766,10 +776,12 @@ class ConversationActivity : AppCompatActivity() {
         super.onPause()
         send(PttService.ACTION_DETACH)
         runCatching { unregisterReceiver(receiver) }
+        statusLabel.removeCallbacks(thinkTick)   // stop the self-reposting ticker; a turn ending in MSG while away would leave it running forever
     }
 
     override fun onDestroy() {
         super.onDestroy(); cancelThinking()
+        statusLabel.removeCallbacks(thinkTick); statusRow.removeCallbacks(clearStatusLater)
         runCatching { unregisterReceiver(screenOffReceiver) }
     }
 }

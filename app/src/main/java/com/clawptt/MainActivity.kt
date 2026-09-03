@@ -12,13 +12,11 @@ import android.os.Bundle
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.provider.Settings
-import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
-import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -27,7 +25,6 @@ import android.view.KeyEvent
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
-import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.SwitchCompat
 import androidx.core.app.ActivityCompat
@@ -162,8 +159,6 @@ class MainActivity : AppCompatActivity() {
             edit("System prompt", cfg.systemPrompt, false, multiline = true) { cfg.systemPrompt = it.trim(); render() }
         })
         content.addView(hint("How the agent should answer. Default is tuned for short, spoken replies on the R1. Clear the box to restore the default."))
-        content.addView(gap(10))
-        content.addView(toggleRow("Auto-reconnect", "Retry on wake", cfg.autoReconnect) { cfg.autoReconnect = it })
 
         sectionHeader("Speech to text")
         content.addView(sttPicker())
@@ -187,14 +182,12 @@ class MainActivity : AppCompatActivity() {
         sectionHeader("Behavior")
         content.addView(toggleRow("Live transcript preview", "Show words as you speak (on-device Vosk) while a cloud Whisper engine does the accurate final. Needs the Vosk model.", cfg.livePreview) { cfg.livePreview = it })
         content.addView(gap(10))
-        content.addView(toggleRow("Show over lock screen", "Panel wakes the display", cfg.showOverLock) { cfg.showOverLock = it })
-        content.addView(gap(10))
         content.addView(toggleRow("Natural scrolling", "Reverse the wheel — move it up to scroll the page down (Apple-style)", cfg.naturalScroll) { cfg.naturalScroll = it })
         content.addView(gap(10))
         content.addView(sliderRow("Hold to talk", "How long to hold the side button before it starts listening",
             250f, 1200f, 50f, cfg.holdThresholdMs.toFloat(), { "${it.toInt()} ms" }) { cfg.holdThresholdMs = it.toInt() })
         content.addView(gap(10))
-        if (deviceHasVibrator()) {   // the R1 has no motor — hide the dead toggle there
+        if (deviceHasVibrator()) {   // framework vibrator, or the R1's root sysfs node — hide the toggle only when neither exists
             content.addView(toggleRow("Haptic feedback", "Buzz when a hold registers and when a photo snaps", cfg.haptics) { cfg.haptics = it })
             content.addView(gap(10))
         }
@@ -205,8 +198,6 @@ class MainActivity : AppCompatActivity() {
         content.addView(toggleRow("Pre-generate audio", "Text-only: ready the play button in the background", cfg.preGenAudio) { cfg.preGenAudio = it })
         content.addView(gap(10))
         content.addView(toggleRow("Buffer on cellular", "Smoother network TTS on mobile data (waits for the full clip)", cfg.bufferOnCellular) { cfg.bufferOnCellular = it })
-        content.addView(gap(10))
-        content.addView(toggleRow("Ongoing notification", "Keeps the service alive", cfg.ongoingNotification) { cfg.ongoingNotification = it })
 
         sectionHeader("Power saver")
         content.addView(toggleRow("Airplane when idle",
@@ -266,7 +257,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun sttFields() {
-        val accent = C(R.color.oc_sage)
+        val accent = C(R.color.oc_accent)
         when (cfg.sttMode) {
             Config.SttMode.GATEWAY -> {
                 groupHeader("Self-host · setup", accent)
@@ -433,8 +424,8 @@ class MainActivity : AppCompatActivity() {
         left.addView(caption("vosk-model-small-en-us · 40 MB", C(R.color.oc_text_quaternary)))
         top.addView(left, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         val chipText = if (ready) "Ready" else voskStatus.ifBlank { "Missing" }
-        top.addView(chip(chipText, if (ready) C(R.color.oc_sage_dark) else C(R.color.oc_accent_dark),
-            if (ready) C(R.color.oc_sage_pale) else C(R.color.oc_accent_light)))
+        top.addView(chip(chipText, if (ready) C(R.color.oc_accent_dark) else C(R.color.oc_accent_dark),
+            if (ready) C(R.color.oc_accent_pale) else C(R.color.oc_accent_light)))
         card.addView(top)
         card.addView(gap(12))
         card.addView(btn(if (ready) "Re-download model" else "Download model", 0, C(R.color.oc_text_secondary), C(R.color.oc_stroke)) {
@@ -515,8 +506,8 @@ class MainActivity : AppCompatActivity() {
         val card = cardBase()
         val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         r.addView(body(title, C(R.color.oc_text), 12.5f), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        r.addView(chip(chipText, if (ok) C(R.color.oc_sage_dark) else C(R.color.oc_accent_dark),
-            if (ok) C(R.color.oc_sage_pale) else C(R.color.oc_accent_light)))
+        r.addView(chip(chipText, if (ok) C(R.color.oc_accent_dark) else C(R.color.oc_accent_dark),
+            if (ok) C(R.color.oc_accent_pale) else C(R.color.oc_accent_light)))
         card.addView(r)
         if (!ok) { card.isClickable = true; card.setOnClickListener { onClick() } }
         return card
@@ -582,7 +573,7 @@ class MainActivity : AppCompatActivity() {
         val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(2f), dp(20f), 0, 0) }
         r.addView(ImageView(this).apply { setImageResource(R.drawable.mascot); alpha = 0.55f; scaleType = ImageView.ScaleType.FIT_CENTER },
             LinearLayout.LayoutParams(dp(30f), dp(30f)).apply { rightMargin = dp(10f) })
-        r.addView(caption("openclaw · build 41 · Rabbit R1", C(R.color.oc_text_quaternary)))
+        r.addView(caption("openclaw · v${BuildConfig.VERSION_NAME} · Rabbit R1", C(R.color.oc_text_quaternary)))
         return r
     }
 
@@ -609,7 +600,6 @@ class MainActivity : AppCompatActivity() {
         isClickable = true; setOnClickListener { onClick() }
     }
     private fun gap(h: Int) = View(this).apply { layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, dp(h.toFloat())) }
-    private fun tall() = LinearLayout.LayoutParams(MATCH_PARENT, dp(56f))
     private fun stateList(on: Int, off: Int) = ColorStateList(
         arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()), intArrayOf(on, off))
 
@@ -624,16 +614,16 @@ class MainActivity : AppCompatActivity() {
     private fun edit(title: String, current: String, password: Boolean, multiline: Boolean = false, onSave: (String) -> Unit) =
         Dialogs.input(this, title, current, password, multiline, onSave)
 
+    /** Probes the gateway with GET /v1/models (auth + reachability) — no chat turn is posted into the session. */
     private fun testConnection() {
         connText.text = "Testing…"; connDot.background = Ui.pill(C(R.color.oc_text_quaternary))
         ensurePermissions()
-        Thread {
-            val ok = runCatching { GatewayClient(cfg).chat("ping"); true }.getOrDefault(false)
-            runOnUiThread {
-                connDot.background = Ui.pill(if (ok) C(R.color.oc_sage_light) else C(R.color.oc_accent_deep))
-                connText.text = if (ok) "Connected · ${host(cfg.baseUrl)}" else "Offline · check gateway"
-            }
-        }.start()
+        GatewayCatalog.clear()   // force a real fetch rather than answering from the cache
+        GatewayCatalog.load(cfg.baseUrl, cfg.token) { ids ->
+            val ok = !ids.isNullOrEmpty()
+            connDot.background = Ui.pill(if (ok) C(R.color.oc_accent_light) else C(R.color.oc_accent_deep))
+            connText.text = if (ok) "Connected · ${host(cfg.baseUrl)}" else "Offline · check gateway"
+        }
     }
 
     private fun ensurePermissions() {

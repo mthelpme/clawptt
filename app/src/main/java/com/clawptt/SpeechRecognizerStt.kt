@@ -3,7 +3,6 @@ package com.clawptt
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.os.Build
 import android.os.Bundle
 import android.speech.RecognitionListener
 import android.speech.RecognitionService
@@ -26,7 +25,7 @@ class SpeechRecognizerStt(private val ctx: Context) {
     fun start() {
         destroy()
         val comp = findWhisperService()
-        recognizer = if (comp != null && Build.VERSION.SDK_INT >= 31)
+        recognizer = if (comp != null)
             SpeechRecognizer.createSpeechRecognizer(ctx, comp)
         else
             SpeechRecognizer.createSpeechRecognizer(ctx)

@@ -28,6 +28,9 @@ import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
 import android.text.TextUtils
+import android.text.method.LinkMovementMethod
+import android.text.util.Linkify
+import android.util.Log
 import android.util.Size
 import android.util.TypedValue
 import android.view.Gravity
@@ -38,7 +41,6 @@ import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowManager
-import android.view.animation.LinearInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -78,7 +80,6 @@ class PttActivity : Activity() {
     private lateinit var volSlider: SeekBar
     private lateinit var volWrap: View          // vertical volume column shown to the right of the answer
     private var volShown = false                // whether the volume column is up (answer screen only)
-    private var lastAnsSpeaking = false; private var lastAnsText = ""; private var lastAnsRecap = ""  // to re-render on toggle
     private var answerRowRef: LinearLayout? = null   // the answer's horizontal row, so we can add/remove the volume column live
     private val hideVol = Runnable { if (volShown) { volShown = false; detach(volWrap) } }   // auto-hide, no re-render
     private var answerScroll: ScrollView? = null   // set on the answer screen so the wheel scrolls it
@@ -93,15 +94,14 @@ class PttActivity : Activity() {
     private var previewSurface: Surface? = null
     private var previewSize = Size(1280, 960)
     private var jpegSize = Size(1280, 960)
-    private var sensorOrientation = 90
-    private var sessionReady = false
-    private var pendingCaptureTurn = -1     // capture requested before the session was ready
+    @Volatile private var sessionReady = false      // written on the camera thread, read on main
+    @Volatile private var pendingCaptureTurn = -1   // capture requested before the session was ready
     private var captureTurn = 0
     @Volatile private var visionCapturing = false   // still-capture in flight → don't tear the camera down
-    private val visionFacing = Motor.REAR   // rear = points at the scene, upright
 
     private val ui = Handler(Looper.getMainLooper())
     private var breathe: ValueAnimator? = null
+    private val liveAnims = ArrayList<ValueAnimator>()   // infinite waveform/dots animators → cancelled on every render
     private var listenStart = 0L
     private val timerTick = object : Runnable {
         override fun run() {
@@ -244,11 +244,12 @@ class PttActivity : Activity() {
         // Re-entering VISION while it's already showing (e.g. a duplicate intent + broadcast) must NOT
         // rebuild the preview / reopen the camera.
         if (phase == "VISION" && renderedPhase == "VISION" && visionPreview != null) return
-        stopBreathe(); ui.removeCallbacks(timerTick); ui.removeCallbacks(thinkTick)
+        stopBreathe(); liveAnims.forEach { it.cancel() }; liveAnims.clear()
+        ui.removeCallbacks(timerTick); ui.removeCallbacks(thinkTick)
         statusTimer.visibility = View.GONE; cancelBtn.visibility = View.GONE; chatBtn.visibility = View.GONE; muteBtn.visibility = View.GONE
         if (renderedPhase == "VISION" && phase != "VISION" && !visionCapturing) closeVisionCamera()   // leaving vision → release the camera (unless a shot is mid-flight)
         center.removeAllViews(); actions.removeAllViews(); detach(mascot); detach(glow)
-        if (phase != "SPEAKING" && phase != "READ") { volShown = false; detach(volWrap); root.removeCallbacks(hideVol); answerRowRef = null }   // answer-only
+        if (phase != "SPEAKING" && phase != "READ") { volShown = false; detach(volWrap); ui.removeCallbacks(hideVol); answerRowRef = null; answerScroll = null }   // answer-only
         when (phase) {
             "VISION" -> renderVision(body)
             "LISTENING" -> renderListening(body)
@@ -267,7 +268,7 @@ class PttActivity : Activity() {
 
     private fun renderIdle() {
         root.background = Ui.bgGradient(C(R.color.oc_bg_grad_top), C(R.color.oc_bg_grad_bottom))
-        setStatus(C(R.color.oc_sage_light), "openclaw ready", C(R.color.oc_text_secondary))
+        setStatus(C(R.color.oc_accent_light), "openclaw ready", C(R.color.oc_text_secondary))
         val block = orbBlock(178, 210, glowCol(R.color.oc_accent, 0.30f), 0.90f, 1f)
         block.addView(spacer(20)); block.addView(display("Hold to talk", C(R.color.oc_accent_pale), 20f))
         block.addView(spacer(10))
@@ -275,14 +276,15 @@ class PttActivity : Activity() {
         visionChip()?.let { block.addView(spacer(16)); block.addView(it) }   // active photo → shown; ✕ clears
         center.addView(block, centerParams())
         startBreathe(2600)
-        actions.addView(pill("PTT · side key", C(R.color.oc_text_secondary), C(R.color.oc_stroke)) {}, wrapCenter())
+        actions.addView(pill("PTT · side key", C(R.color.oc_text_secondary), C(R.color.oc_stroke)) {}.apply { isClickable = false }, wrapCenter())   // badge, not a button
     }
 
     private fun renderListening(partial: String) {
         root.background = Ui.bgGradient(C(R.color.oc_bg_listen_top), C(R.color.oc_bg_listen_mid))
-        setStatus(C(R.color.oc_sage_pale), "listening", C(R.color.oc_sage_light))
+        setStatus(C(R.color.oc_accent_pale), "listening", C(R.color.oc_accent_light))
+        statusTimer.setTextColor(C(R.color.oc_sage_dim))   // explicit: renderThinking recolours it and nothing else restores it
         listenStart = SystemClock.elapsedRealtime(); statusTimer.visibility = View.VISIBLE; ui.post(timerTick)
-        val block = orbBlock(146, 178, glowCol(R.color.oc_sage, 0.32f), 1f, 1f)
+        val block = orbBlock(146, 178, glowCol(R.color.oc_accent, 0.32f), 1f, 1f)
         block.addView(spacer(14)); block.addView(waveform())
         if (partial.isNotBlank()) {
             block.addView(spacer(12))
@@ -292,7 +294,7 @@ class PttActivity : Activity() {
         center.addView(block, centerParams())
         startBreathe(2400)
         // Release the side key to send — so no Send button. Just a centered circular X to cancel.
-        actions.addView(circleIconBtn(R.drawable.ic_close, C(R.color.oc_sage_pale), 22f) {
+        actions.addView(circleIconBtn(R.drawable.ic_close, C(R.color.oc_accent_pale), 22f) {
             send(PttService.ACTION_CANCEL); finish()
         }, LinearLayout.LayoutParams(dp(54f), dp(54f)))
     }
@@ -324,14 +326,13 @@ class PttActivity : Activity() {
 
     /** Merged Speaking + Response: one scrollable document. */
     private fun renderAnswer(speaking: Boolean, answer: String, recap: String) {
-        lastAnsSpeaking = speaking; lastAnsText = answer; lastAnsRecap = recap   // remembered so toggleVol can re-render
         root.background = Ui.bgGradient(C(R.color.oc_bg_grad_top), C(R.color.oc_bg_grad_bottom))
         statusRow.visibility = View.GONE
         val doc = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
         val iconRes = if (speaking) R.drawable.ic_volume else R.drawable.ic_check
-        val ringColor = if (speaking) C(R.color.oc_accent_dark) else C(R.color.oc_sage_dark)
-        val iconTint = if (speaking) C(R.color.oc_accent_light) else C(R.color.oc_sage_pale)
+        val ringColor = if (speaking) C(R.color.oc_accent_dark) else C(R.color.oc_accent_dark)
+        val iconTint = if (speaking) C(R.color.oc_accent_light) else C(R.color.oc_accent_pale)
         val ring = FrameLayout(this).apply {
             background = Ui.pill(ringColor)
             addView(iconView(iconRes, iconTint), FrameLayout.LayoutParams(dp(18f), dp(18f), Gravity.CENTER))
@@ -373,8 +374,8 @@ class PttActivity : Activity() {
         val answerView = bodyText(answer, C(R.color.oc_text_bright), 12.5f, 9999, 999).apply {
             gravity = Gravity.START
             setLinkTextColor(C(R.color.oc_accent_light))
-            android.text.util.Linkify.addLinks(this, android.text.util.Linkify.WEB_URLS)   // make URLs tappable
-            movementMethod = android.text.method.LinkMovementMethod.getInstance()
+            Linkify.addLinks(this, Linkify.WEB_URLS)   // make URLs tappable
+            movementMethod = LinkMovementMethod.getInstance()
         }
         val answerScrollView = ScrollView(this).apply { addView(answerView); isVerticalScrollBarEnabled = true; answerScroll = this }
         // Answer (weighted) with the vertical volume column on its right when toggled on.
@@ -418,7 +419,7 @@ class PttActivity : Activity() {
 
     /** A compact "photo in context" chip (active vision photo re-attached to follow-ups); null if none. */
     private fun visionChip(): View? {
-        val path = runCatching { cfg.activeImage(cfg.sessionKey)?.takeIf { java.io.File(it).exists() } }.getOrNull() ?: return null
+        val path = runCatching { cfg.activeImage(cfg.sessionKey)?.takeIf { File(it).exists() } }.getOrNull() ?: return null
         lateinit var chip: LinearLayout
         val thumb = ImageView(this).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
@@ -441,16 +442,17 @@ class PttActivity : Activity() {
     }
 
     private fun decodeThumb(path: String, maxDim: Int) = runCatching {
-        val b = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        android.graphics.BitmapFactory.decodeFile(path, b)
+        val b = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, b)
         var s = 1; while (maxOf(b.outWidth, b.outHeight) / s > maxDim) s *= 2
-        android.graphics.BitmapFactory.decodeFile(path, android.graphics.BitmapFactory.Options().apply { inSampleSize = s })
+        BitmapFactory.decodeFile(path, BitmapFactory.Options().apply { inSampleSize = s })
     }.getOrNull()
 
     // ---------- vision (camera preview + still capture) ----------
     private fun renderVision(partial: String) {
         root.background = Ui.bgGradient(C(R.color.oc_bg_listen_top), C(R.color.oc_bg_listen_mid))
-        setStatus(C(R.color.oc_sage_pale), "vision · aim & speak", C(R.color.oc_sage_light))
+        setStatus(C(R.color.oc_accent_pale), "vision · aim & speak", C(R.color.oc_accent_light))
+        statusTimer.setTextColor(C(R.color.oc_sage_dim))   // explicit (see renderListening)
         listenStart = SystemClock.elapsedRealtime(); statusTimer.visibility = View.VISIBLE; ui.post(timerTick)
         sessionReady = false; pendingCaptureTurn = -1
 
@@ -476,7 +478,7 @@ class PttActivity : Activity() {
             }, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = dp(12f) })
         }
         startBreathe(2400)
-        actions.addView(circleIconBtn(R.drawable.ic_close, C(R.color.oc_sage_pale), 22f) {
+        actions.addView(circleIconBtn(R.drawable.ic_close, C(R.color.oc_accent_pale), 22f) {
             send(PttService.ACTION_CANCEL); finish()
         }, LinearLayout.LayoutParams(dp(54f), dp(54f)))
     }
@@ -496,7 +498,6 @@ class PttActivity : Activity() {
         runCatching {
             val id = cm.cameraIdList.firstOrNull() ?: run { send(PttService.ACTION_VISION_NO_CAMERA); return }
             val chars = cm.getCameraCharacteristics(id)
-            sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
             val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             map?.getOutputSizes(ImageFormat.JPEG)?.let { jpegSize = pickSize(it, 1280) }
             map?.getOutputSizes(SurfaceTexture::class.java)?.let { previewSize = pickSize(it, 1280) }
@@ -508,19 +509,20 @@ class PttActivity : Activity() {
             ui.post { configureTransform(visionPreview?.width ?: 0, visionPreview?.height ?: 0) }
             cm.openCamera(id, deviceCb, camHandler)
         }.onFailure {
-            android.util.Log.w("ClawPTT", "vision openCamera failed: ${it.message}"); send(PttService.ACTION_VISION_NO_CAMERA)
+            Log.w("ClawPTT", "vision openCamera failed: ${it.message}"); send(PttService.ACTION_VISION_NO_CAMERA)
         }
     }
 
     private val deviceCb = object : CameraDevice.StateCallback() {
         override fun onOpened(dev: CameraDevice) {
+            if (visionPreview == null || camHandler == null) { dev.close(); return }   // closed while opening → don't keep it
             cameraDevice = dev
             runCatching { dev.createCaptureSession(listOfNotNull(previewSurface, imageReader?.surface), sessionCb, camHandler) }
-                .onFailure { android.util.Log.w("ClawPTT", "vision session create failed: ${it.message}") }
+                .onFailure { Log.w("ClawPTT", "vision session create failed: ${it.message}") }
         }
         override fun onDisconnected(dev: CameraDevice) { dev.close(); if (cameraDevice === dev) cameraDevice = null }
         override fun onError(dev: CameraDevice, e: Int) {
-            dev.close(); if (cameraDevice === dev) cameraDevice = null; android.util.Log.w("ClawPTT", "vision camera error $e")
+            dev.close(); if (cameraDevice === dev) cameraDevice = null; Log.w("ClawPTT", "vision camera error $e")
         }
     }
 
@@ -536,18 +538,15 @@ class PttActivity : Activity() {
                 s.setRepeatingRequest(req.build(), null, camHandler)
                 sessionReady = true
                 if (pendingCaptureTurn >= 0) { val t = pendingCaptureTurn; pendingCaptureTurn = -1; captureStill(t) }
-            }.onFailure { android.util.Log.w("ClawPTT", "vision preview start failed: ${it.message}") }
+            }.onFailure { Log.w("ClawPTT", "vision preview start failed: ${it.message}") }
         }
-        override fun onConfigureFailed(s: CameraCaptureSession) { android.util.Log.w("ClawPTT", "vision session config failed") }
+        override fun onConfigureFailed(s: CameraCaptureSession) { Log.w("ClawPTT", "vision session config failed") }
     }
 
     private fun captureStill(turn: Int) {
         val dev = cameraDevice; val s = captureSession; val reader = imageReader
-        if (dev == null || s == null || reader == null || !sessionReady) {
-            android.util.Log.i("ClawPTT", "vision capture deferred (session not ready) turn=$turn"); pendingCaptureTurn = turn; return
-        }
+        if (dev == null || s == null || reader == null || !sessionReady) { pendingCaptureTurn = turn; return }   // deferred until the session is ready
         captureTurn = turn; visionCapturing = true
-        android.util.Log.i("ClawPTT", "vision captureStill turn=$turn")
         runCatching {
             val req = dev.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                 addTarget(reader.surface)
@@ -556,7 +555,7 @@ class PttActivity : Activity() {
             }
             s.capture(req.build(), null, camHandler)
         }.onFailure {
-            android.util.Log.w("ClawPTT", "vision capture failed: ${it.message}"); visionCapturing = false; send(PttService.ACTION_VISION_NO_CAMERA)
+            Log.w("ClawPTT", "vision capture failed: ${it.message}"); visionCapturing = false; send(PttService.ACTION_VISION_NO_CAMERA)
         }
     }
 
@@ -574,16 +573,15 @@ class PttActivity : Activity() {
     /** Decode → rotate upright → downscale ≤1024 → JPEG q80 → cacheDir. Returns absolute path or null. */
     private fun saveVisionJpeg(bytes: ByteArray): String? = runCatching {
         var bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
-        // The ImageReader JPEG is NOT auto-rotated (unlike the preview): the rear frame arrives 90° off,
-        // so rotate it upright. FRONT is a further 180° (the flipped lens).
-        val rot = if (visionFacing == Motor.FRONT) 270 else 90
-        val m = Matrix().apply { if (rot != 0) postRotate(rot.toFloat()) }
+        // The ImageReader JPEG is NOT auto-rotated (unlike the preview): the rear sensor is mounted at 90°,
+        // so rotate it upright.
+        val rot = 90
+        val m = Matrix().apply { postRotate(rot.toFloat()) }
         val scale = minOf(1f, 1024f / maxOf(bmp.width, bmp.height))
         if (scale < 1f) m.postScale(scale, scale)
         if (!m.isIdentity) bmp = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
         val f = File(cacheDir, "vision_$captureTurn.jpg")
         FileOutputStream(f).use { bmp.compress(Bitmap.CompressFormat.JPEG, 80, it) }
-        android.util.Log.i("ClawPTT", "vision jpeg saved ${f.length()}B ${bmp.width}x${bmp.height} rot=$rot -> ${f.absolutePath}")
         f.absolutePath
     }.getOrNull()
 
@@ -635,13 +633,13 @@ class PttActivity : Activity() {
 
     private fun waveform(): View {
         val hs = intArrayOf(14, 24, 34, 40, 30, 20, 26, 12)
-        val cs = intArrayOf(R.color.oc_sage, R.color.oc_sage, R.color.oc_sage_light, R.color.oc_sage_pale,
-            R.color.oc_sage_light, R.color.oc_sage, R.color.oc_sage, R.color.oc_sage_dim)
+        val cs = intArrayOf(R.color.oc_accent, R.color.oc_accent, R.color.oc_accent_light, R.color.oc_accent_pale,
+            R.color.oc_accent_light, R.color.oc_accent, R.color.oc_accent, R.color.oc_sage_dim)
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.BOTTOM }
         hs.forEachIndexed { i, h ->
             val bar = View(this).apply { background = Ui.pill(C(cs[i])) }
             row.addView(bar, LinearLayout.LayoutParams(dp(7f), dp(h.toFloat())).apply { rightMargin = if (i < 7) dp(7f) else 0 })
-            ValueAnimator.ofFloat(0.4f, 1f, 0.5f).apply {
+            liveAnims += ValueAnimator.ofFloat(0.4f, 1f, 0.5f).apply {
                 duration = 900 + i * 60L; repeatCount = ValueAnimator.INFINITE; repeatMode = ValueAnimator.REVERSE
                 addUpdateListener { bar.scaleY = it.animatedValue as Float }; start()
             }
@@ -654,7 +652,7 @@ class PttActivity : Activity() {
         for (i in 0..2) {
             val d = View(this).apply { background = Ui.pill(C(R.color.oc_accent)) }
             row.addView(d, LinearLayout.LayoutParams(dp(13f), dp(13f)).apply { rightMargin = if (i < 2) dp(12f) else 0 })
-            ValueAnimator.ofFloat(0.25f, 1f).apply {
+            liveAnims += ValueAnimator.ofFloat(0.25f, 1f).apply {
                 duration = 1100; startDelay = i * 180L; repeatCount = ValueAnimator.INFINITE
                 repeatMode = ValueAnimator.REVERSE; addUpdateListener { d.alpha = it.animatedValue as Float }; start()
             }
@@ -722,8 +720,6 @@ class PttActivity : Activity() {
 
     private fun centerParams() = FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.CENTER)
     private fun wrapCenter() = LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { gravity = Gravity.CENTER }
-    private fun half() = LinearLayout.LayoutParams(0, dp(56f), 1f)
-    private fun grow() = LinearLayout.LayoutParams(0, dp(56f), 1f)
     private fun full() = LinearLayout.LayoutParams(MATCH_PARENT, dp(56f))
 
     private fun startBreathe(period: Long) {
@@ -745,9 +741,9 @@ class PttActivity : Activity() {
             volSlider.progress = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
             detach(volWrap)
             row.addView(volWrap, LinearLayout.LayoutParams(dp(50f), MATCH_PARENT).apply { leftMargin = dp(6f) })
-            root.removeCallbacks(hideVol); root.postDelayed(hideVol, 2000)   // auto-hide when idle
+            ui.removeCallbacks(hideVol); ui.postDelayed(hideVol, 2000)   // auto-hide when idle
         } else {
-            volShown = false; detach(volWrap); root.removeCallbacks(hideVol)
+            volShown = false; detach(volWrap); ui.removeCallbacks(hideVol)
         }
     }
 
@@ -768,7 +764,7 @@ class PttActivity : Activity() {
                     val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
                     val next = (audio.getStreamVolume(AudioManager.STREAM_MUSIC) + if (up) 1 else -1).coerceIn(0, max)
                     audio.setStreamVolume(AudioManager.STREAM_MUSIC, next, 0); volSlider.progress = next
-                    root.removeCallbacks(hideVol); root.postDelayed(hideVol, 2000)   // keep it up while adjusting
+                    ui.removeCallbacks(hideVol); ui.postDelayed(hideVol, 2000)   // keep it up while adjusting
                     return true
                 }
                 val d = dp(96f)
@@ -796,6 +792,15 @@ class PttActivity : Activity() {
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(receiver, f, Context.RECEIVER_NOT_EXPORTED)
         else @Suppress("UnspecifiedRegisterReceiverFlag") registerReceiver(receiver, f)
     }
-    override fun onPause() { super.onPause(); runCatching { unregisterReceiver(receiver) }; closeVisionCamera() }
-    override fun onDestroy() { super.onDestroy(); stopBreathe(); ui.removeCallbacks(timerTick); closeVisionCamera() }
+    override fun onPause() {
+        super.onPause(); runCatching { unregisterReceiver(receiver) }
+        // A still mid-flight can't complete once the camera goes → tell the service so it isn't left waiting for a JPEG.
+        if (visionCapturing) { visionCapturing = false; send(PttService.ACTION_VISION_NO_CAMERA) }
+        closeVisionCamera()
+    }
+    override fun onDestroy() {
+        super.onDestroy(); stopBreathe(); liveAnims.forEach { it.cancel() }; liveAnims.clear()
+        ui.removeCallbacksAndMessages(null)   // timerTick, thinkTick (self-reposting), hideVol, pending camera posts
+        closeVisionCamera()
+    }
 }

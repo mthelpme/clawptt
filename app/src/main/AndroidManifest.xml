@@ -8,13 +8,13 @@
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <!-- Not for an overlay window: kept for the background-activity-start exemption so the
+         service can launch PttActivity from the lock screen -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.VIBRATE" />
-    <!-- Power saver: exact alarm for the idle radio-cut; boot to re-arm -->
+    <!-- Power saver: exact alarm for the idle radio-cut -->
     <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
-    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <!-- Package visibility (Android 11+): needed to bind to the system TTS engine (SherpaTTS) -->
     <queries>
@@ -28,7 +28,7 @@
 
     <application
         android:allowBackup="false"
-        android:label="openclaw"
+        android:label="@string/app_name"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
@@ -38,11 +38,6 @@
             android:name=".MainActivity"
             android:exported="false"
             android:label="Settings" />
-
-        <activity
-            android:name=".HistoryActivity"
-            android:exported="false"
-            android:label="History" />
 
         <!-- Dedicated continuous-conversation page (persistent chat, hardware PTT) — the launcher home -->
         <activity

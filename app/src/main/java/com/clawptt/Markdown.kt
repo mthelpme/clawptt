@@ -1,7 +1,7 @@
 package com.clawptt
 
 /**
- * Strips Markdown so neither the TTS nor the panel reads/【shows】 asterisks, backticks,
+ * Strips Markdown so neither the TTS nor the panel reads/shows asterisks, backticks,
  * headings, list bullets, link syntax, etc. Keeps the human-readable text.
  */
 fun stripMarkdown(input: String): String {
@@ -14,9 +14,11 @@ fun stripMarkdown(input: String): String {
     t = t.replace(Regex("(?m)^\\s*[-*+]\\s+"), "")             // - bullet lists
     t = t.replace(Regex("(?m)^\\s*\\d+\\.\\s+"), "")           // 1. numbered lists
     t = t.replace(Regex("(\\*\\*|__)(.+?)\\1"), "$2")          // **bold**
-    t = t.replace(Regex("(\\*|_)(.+?)\\1"), "$2")              // *italic*
+    // *italic* / _italic_ — delimiters must sit at a word boundary so snake_case identifiers survive
+    t = t.replace(Regex("(?<!\\w)(\\*|_)(?=\\S)(.+?)(?<=\\S)\\1(?!\\w)"), "$2")
     t = t.replace(Regex("~~(.+?)~~"), "$1")                    // ~~strike~~
-    t = t.replace(Regex("[*_`~#>|]"), "")                      // stray symbols
+    t = t.replace(Regex("[*`~]"), "")                          // stray emphasis / code symbols
+    t = t.replace(Regex("(?m)^[#>]+\\s*"), "")                 // leftover heading / quote markers at line start
     t = t.replace(Regex("[ \\t]{2,}"), " ")
     t = t.replace(Regex("\\n{3,}"), "\n\n")
     return t.trim()

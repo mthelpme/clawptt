@@ -13,7 +13,6 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.io.File
-import java.util.Locale
 
 /**
  * Speaks the assistant reply.
@@ -28,8 +27,8 @@ class TtsEngine(private val ctx: Context, private val cfg: Config) {
     private var tts: TextToSpeech? = null
     @Volatile private var ready = false
     @Volatile private var pending: String? = null
-    private var player: MediaPlayer? = null
-    private var kokoroCall: okhttp3.Call? = null
+    @Volatile private var player: MediaPlayer? = null
+    @Volatile private var kokoroCall: okhttp3.Call? = null
     @Volatile private var track: AudioTrack? = null
     // Generous timeouts: on cellular we download the WHOLE clip (Venice streaming:false holds the
     // connection during generation), so 30s was too short for long replies. callTimeout caps a
@@ -224,10 +223,6 @@ class TtsEngine(private val ctx: Context, private val cfg: Config) {
         if (want.isNotBlank())
             runCatching { tts?.voices?.firstOrNull { it.name.equals(want, true) }?.let { tts?.voice = it } }
     }
-
-    /** Names of available system voices (for the settings picker / logging). */
-    fun voiceNames(): List<String> =
-        runCatching { tts?.voices?.map { "${it.name} (${it.locale})" }?.sorted() ?: emptyList() }.getOrDefault(emptyList())
 
     private fun sysSpeak(text: String) {
         android.util.Log.i("ClawPTT", "TTS speak voice=${tts?.voice?.name}")

@@ -1,12 +1,11 @@
 package com.clawptt
 
-
 /**
- * Drives the R1's vibrator directly via its LED-class sysfs node. The custom ROM doesn't register a
- * vibrator with Android's framework (`Vibrator.hasVibrator()` == false, `isVibratorControllerRegistered`
- * == false), so the standard `vibrate()` API no-ops even though the motor physically exists. Same story
- * as [Motor] — write the node with root (`su`). The interface is the LED "timed activation" pair:
- * write `duration` (ms), then `activate` = 1.
+ * Drives the R1's vibrator directly via its LED-class sysfs node. The custom ROM's framework
+ * advertises a vibrator (`Vibrator.hasVibrator()` == true) but never registers a controller for it
+ * (`isVibratorControllerRegistered` == false), so the standard `vibrate()` API silently no-ops even
+ * though the motor physically exists. Same story as [Motor] — write the node with root (`su`). The
+ * interface is the LED "timed activation" pair: write `duration` (ms), then `activate` = 1.
  *
  * On hardware with a real framework vibrator (e.g. the planned Pixel port) prefer the Vibrator API and
  * ignore this — [nodeExists] is false there anyway.

@@ -11,7 +11,7 @@ package com.clawptt
  * thread (it shells out to su).
  */
 object Motor {
-    const val NODE = "/sys/devices/platform/step_motor_ms35774/orientation"
+    private const val NODE = "/sys/devices/platform/step_motor_ms35774/orientation"
     const val FRONT = 0
     const val REAR = 180
     const val STOW = 90

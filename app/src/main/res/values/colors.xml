@@ -23,12 +23,7 @@
     <color name="oc_on_accent">#FF1A0608</color>
 
     <!-- secondary — input side: STT, listening. Now Claw Red too (teal removed by request). -->
-    <color name="oc_sage">#FFFF5A50</color>
-    <color name="oc_sage_light">#FFFF7D75</color>
-    <color name="oc_sage_pale">#FFFFB3AD</color>
     <color name="oc_sage_dim">#FFD1524A</color>
-    <color name="oc_sage_dark">#FF3A0F10</color>
-    <color name="oc_on_sage">#FF1A0608</color>
     <color name="oc_transcript">#FFFFCFC9</color>
 
     <!-- text (cool grays on Space Dark) -->

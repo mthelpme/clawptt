@@ -57,16 +57,19 @@ class PttAccessibilityService : AccessibilityService() {
     private var readerThread: Thread? = null
     @Volatile private var readerProc: Process? = null
     private var btnDown = false                   // evdev press state, for de-duping repeats
+    private var receiverRegistered = false        // onServiceConnected can fire again; register once
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
-        runCatching {
-            registerReceiver(screenReceiver, IntentFilter().apply {
-                addAction(Intent.ACTION_SCREEN_OFF)
-                addAction(Intent.ACTION_SCREEN_ON)
-                addAction(Intent.ACTION_USER_PRESENT)
-            })
+        if (!receiverRegistered) {
+            receiverRegistered = runCatching {
+                registerReceiver(screenReceiver, IntentFilter().apply {
+                    addAction(Intent.ACTION_SCREEN_OFF)
+                    addAction(Intent.ACTION_SCREEN_ON)
+                    addAction(Intent.ACTION_USER_PRESENT)
+                })
+            }.isSuccess
         }
         startButtonReader()
     }
@@ -151,7 +154,14 @@ class PttAccessibilityService : AccessibilityService() {
      */
     private fun resolveButtonNode(): String = runCatching {
         val p = Runtime.getRuntime().exec(arrayOf("su", "-c", "cat /proc/bus/input/devices"))
-        val text = p.inputStream.bufferedReader().readText()
+        // This runs on every reader respawn (the 1s retry loop), so reap the process and close its
+        // pipes each time — otherwise a denied/slow su leaks a zombie + three fds per iteration.
+        val text = try {
+            p.inputStream.bufferedReader().use { it.readText() }
+        } finally {
+            runCatching { p.waitFor() }
+            p.destroy()
+        }
         val block = text.split("\n\n").firstOrNull { it.contains("Name=\"mtk-kpd\"") }
         val handler = block?.let { Regex("event\\d+").find(it)?.value }
         if (handler != null) "/dev/input/$handler" else "/dev/input/event0"
@@ -172,7 +182,7 @@ class PttAccessibilityService : AccessibilityService() {
         super.onDestroy()
         if (instance === this) instance = null
         stopButtonReader()
-        runCatching { unregisterReceiver(screenReceiver) }
+        if (receiverRegistered) { receiverRegistered = false; runCatching { unregisterReceiver(screenReceiver) } }
     }
 
     companion object {

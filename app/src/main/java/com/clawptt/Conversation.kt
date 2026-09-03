@@ -3,14 +3,15 @@ package com.clawptt
 import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 
 /**
  * Named, resumable conversation threads. Each thread is keyed by its OpenClaw session key
  * (Config.sessionKey) so switching the active key resumes that server-side conversation. Messages
  * for a key live under `msgs_<key>`; a lightweight `index` tracks {key, title, updatedAt, count}
- * for the switcher UI. Auto-titled from the first user message. Kept separate from [History] (the
- * all-time Q&A log). "New chat" mints a new key (Config.newConversation) and leaves old threads
- * intact and resumable — they're only removed by an explicit delete.
+ * for the switcher UI. Auto-titled from the first user message. This is the per-thread store: "New
+ * chat" mints a new key (Config.newConversation) and leaves old threads intact and resumable —
+ * they're only removed by an explicit delete.
  */
 object Conversation {
 
@@ -59,9 +60,6 @@ object Conversation {
         }.sortedByDescending { it.updatedAt }
     }
 
-    fun title(ctx: Context, key: String): String =
-        list(ctx).firstOrNull { it.key == key }?.title ?: "New conversation"
-
     fun rename(ctx: Context, key: String, title: String) {
         val idx = JSONArray(prefs(ctx).getString(INDEX, "[]"))
         for (i in 0 until idx.length()) {
@@ -72,8 +70,9 @@ object Conversation {
         prefs(ctx).edit().putString(INDEX, idx.toString()).apply()
     }
 
-    /** Delete a single thread (messages + index entry). */
+    /** Delete a single thread (messages + index entry), plus any image files its messages reference (cacheDir photos). */
     fun clear(ctx: Context, key: String) {
+        all(ctx, key).forEach { m -> m.image?.let { runCatching { File(it).delete() } } }
         val idx = JSONArray(prefs(ctx).getString(INDEX, "[]"))
         val kept = JSONArray()
         for (i in 0 until idx.length()) if (idx.getJSONObject(i).getString("k") != key) kept.put(idx.getJSONObject(i))
