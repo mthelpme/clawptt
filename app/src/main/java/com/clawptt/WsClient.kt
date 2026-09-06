@@ -63,6 +63,16 @@ class WsClient(
     /** Fired for every `{type:"event"}` frame, on the listener thread. */
     var onEvent: ((name: String, payload: JSONObject) -> Unit)? = null
 
+    /**
+     * The agent id this gateway actually uses, parsed from `hello-ok`'s main session key.
+     *
+     * Assuming "main" is not safe: if the agent segment of a session key is the default id and that id
+     * is *not* in the gateway's configured roster, a legacy-discovery path in the session store seeds
+     * the lookup with `agent:main:main` — the operator's own main row. Reading the real id removes any
+     * chance of binding to it. The official client resolves it the same way.
+     */
+    @Volatile var agentId: String? = null; private set
+
     /** Server-advertised limits from `hello-ok.policy`; read rather than hardcoded. */
     @Volatile var maxPayload: Long = 25L * 1024 * 1024; private set
     @Volatile var maxAttachmentBytes: Long = 20L * 1024 * 1024; private set
@@ -321,6 +331,15 @@ class WsClient(
             }.orEmpty()
             if (approved.isNotEmpty()) cfg.setDeviceScopes(role, approved)
         }
+        // snapshot.sessionDefaults.mainSessionKey looks like "agent:<agentId>:<mainKey>".
+        payload?.optJSONObject("snapshot")?.optJSONObject("sessionDefaults")
+            ?.optString("mainSessionKey")?.ifBlank { null }?.let { mk ->
+                val parts = mk.split(":")
+                if (parts.size >= 3 && parts[0] == "agent" && parts[1].isNotBlank()) {
+                    agentId = parts[1]
+                    Log.i(TAG, "ws[$role] gateway agent id = ${parts[1]}")
+                }
+            }
         payload?.optJSONObject("policy")?.let { p ->
             p.optLong("maxPayload", 0).takeIf { it > 0 }?.let { maxPayload = it }
             p.optJSONObject("attachments")?.let { a ->

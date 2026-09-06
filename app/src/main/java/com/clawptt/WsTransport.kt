@@ -288,15 +288,37 @@ class WsTransport(private val cfg: Config, private val ws: WsClient) : ChatTrans
     // ---------------------------------------------------------------------------------------------
 
     /**
-     * The gateway's own key for this conversation, so a thread keeps its context across transports.
-     * An HTTP turn's `user` field is derived server-side into `agent:<agentId>:openai-user:<user>`,
-     * and reusing that exact shape means flipping transports continues the same session rather than
-     * silently starting a new one.
+     * A **device-scoped** session key: `agent:<agentId>:clawptt:<device>:<conversation>`.
+     *
+     * This deliberately does NOT reuse the `openai-user:` shape the gateway derives for HTTP turns.
+     * That shape was chosen so a thread could carry across transports, but it put this device inside
+     * a namespace the gateway itself owns and creates, and turns from here ended up merged with the
+     * operator's main control-panel session — which then lost history to context compaction. Owning a
+     * namespace no one else writes to is worth more than cross-transport continuity.
+     *
+     * Both components matter: the device id keeps two devices (or this device and the control panel)
+     * apart, and the per-conversation id keeps "New chat" making a genuinely new thread. `clawptt` is
+     * not one of the gateway's reserved suffix prefixes (`subagent:`, `cron:`, `acp:`).
+     *
+     * Consequence, accepted deliberately: a thread started over HTTP does not continue over the
+     * socket, because they no longer address the same session.
      */
-    private fun sessionKey(): String = "agent:${agentId()}:openai-user:${cfg.sessionKey}"
+    private fun sessionKey(): String {
+        val device = runCatching { DeviceIdentity.loadOrCreate(cfg).deviceId.take(12) }
+            .getOrDefault("nodevice")
+        // cfg.sessionKey is "rabbit-r1:<uuid>"; the uuid alone is the per-conversation part.
+        val convo = cfg.sessionKey.substringAfterLast(':').ifBlank { "main" }
+        return "agent:${agentId()}:clawptt:$device:$convo"
+    }
 
-    /** `openclaw/<agentId>`; the `default` alias resolves to the `main` agent. */
+    /**
+     * The agent to address. Prefer the id the gateway reported in `hello-ok` — hardcoding "main" is a
+     * real hazard: when the agent segment is the default id and that id is *not* in the gateway's
+     * roster, the session store's legacy-discovery path seeds the lookup with `agent:main:main`, the
+     * operator's own main row. Fall back to the configured agent target only if hello-ok said nothing.
+     */
     private fun agentId(): String {
+        ws.agentId?.takeIf { it.isNotBlank() }?.let { return it }
         val m = cfg.model.trim()
         val id = if (m.startsWith("openclaw/")) m.removePrefix("openclaw/") else m
         return if (id.isBlank() || id == "default" || id == "openclaw") "main" else id
