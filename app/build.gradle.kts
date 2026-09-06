@@ -11,8 +11,8 @@ android {
         applicationId = "com.clawptt"
         minSdk = 28
         targetSdk = 34
-        versionCode = 8
-        versionName = "0.5.3"
+        versionCode = 9
+        versionName = "1.0.0"
     }
 
     buildTypes {
