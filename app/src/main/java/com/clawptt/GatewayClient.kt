@@ -24,7 +24,7 @@ import java.util.concurrent.atomic.AtomicLong
  * key from it. Note the gateway does NOT run slash commands on this ingress (verified: "/stop" just
  * reaches the model), so cancel = drop the socket, nothing more.
  */
-class GatewayClient(private val cfg: Config) {
+class GatewayClient(private val cfg: Config) : ChatTransport {
 
     // No overall call timeout for streaming; abort only if the stream stalls for readTimeout.
     // readTimeout is the max gap between bytes — during a long tool-using task NO bytes flow until
@@ -38,13 +38,13 @@ class GatewayClient(private val cfg: Config) {
     @Volatile private var currentCall: okhttp3.Call? = null
 
     /** Aborts the in-flight chat request (drops the connection to OpenClaw). */
-    fun cancel() { runCatching { currentCall?.cancel() } }
+    override fun cancel() { runCatching { currentCall?.cancel() } }
 
     /**
      * Streams the reply via SSE. Calls onDelta for each token as it arrives; returns the full
      * text when the stream ends. Blocking; call off the main thread.
      */
-    fun chatStream(userText: String, imageB64: String? = null, onStatus: (String) -> Unit = {}, onDelta: (String) -> Unit): String =
+    override fun chatStream(userText: String, imageB64: String?, onStatus: (String) -> Unit, onDelta: (String) -> Unit): String =
         chatCompletionsStream(userText, imageB64, onStatus, onDelta)
 
     // ---------------------------------------------------------------------------------------------

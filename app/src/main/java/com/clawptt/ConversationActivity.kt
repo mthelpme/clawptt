@@ -453,10 +453,21 @@ class ConversationActivity : AppCompatActivity() {
     // OpenClaw runs agent tools server-side and streams nothing during the wait, so the status strip
     // escalates by elapsed time to keep a long, silent turn legible (there are no tool events to show).
     private var thinkStart = 0L
+    /**
+     * Live tool activity for this turn, parsed out of the THINKING status extra ("🔧  <title>").
+     * The elapsed-time ladder below yields to it: over the socket that ladder is a fallback, not the
+     * main event, and letting the ticker keep overwriting would erase every real tool line.
+     */
+    private var currentTool: String? = null
     private val thinkTick = object : Runnable {
         override fun run() {
             val sec = (SystemClock.elapsedRealtime() - thinkStart) / 1000
+            val tool = currentTool
+            // A real tool name always wins. The time-based wording only exists because the HTTP
+            // transport streams no tool activity at all, so elapsed time is the only honest signal
+            // there; on the socket it is just the gap before the first tool event lands.
             val label = when {
+                tool != null -> "🔧  $tool"
                 sec < 4  -> "Thinking…"
                 sec < 10 -> "Working…"
                 sec < 25 -> "Still working…"
@@ -470,11 +481,14 @@ class ConversationActivity : AppCompatActivity() {
 
     private fun onState(phase: String, status: String, body: String, recap: String) {
         currentPhase = phase
-        if (phase != "THINKING") statusLabel.removeCallbacks(thinkTick)
+        if (phase != "THINKING") { statusLabel.removeCallbacks(thinkTick); currentTool = null }
         when (phase) {
             "LISTENING" -> setStatus(C(R.color.oc_accent_light), if (body.isNotBlank()) "🎙  ${unquote(body)}" else "Listening…", stop = false)
             "THINKING" -> {
                 if (!turnActive) { turnActive = true; userBubbleAdded = false; clearPlaceholderIfAny(); thinkStart = SystemClock.elapsedRealtime() }
+                // The service reports tool activity by prefixing the status with the wrench; an empty
+                // status (or a seq gap) clears it rather than leaving a stale tool on screen.
+                currentTool = status.takeIf { it.startsWith("🔧") }?.removePrefix("🔧")?.trim()?.ifBlank { null }
                 // The transcript arrives in `body` on THINKING (e.g. "“hello”"); add it once, above the answer.
                 ensureUserBubble(body)
                 if (userBubbleAdded && pendingCard == null) {

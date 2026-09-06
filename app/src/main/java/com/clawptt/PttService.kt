@@ -105,6 +105,14 @@ class PttService : Service() {
     private lateinit var tts: TtsEngine
     private lateinit var gateway: GatewayClient
     private lateinit var wsOperator: WsClient
+    private lateinit var wsTransport: WsTransport
+
+    /**
+     * The transport for this turn. An explicit setting, never a silent fallback: if the socket is
+     * down the turn fails visibly rather than quietly reverting to the shared-token HTTP path.
+     */
+    private val transport: ChatTransport
+        get() = if (cfg.transport == Config.Transport.WS) wsTransport else gateway
     private val worker = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
 
@@ -167,6 +175,7 @@ class PttService : Service() {
                 }
             }
         }
+        wsTransport = WsTransport(cfg, wsOperator)
         tts = TtsEngine(this, cfg).also { it.init() }
         tts.onDone = { main.post { if (state == State.SPEAKING) enterRead() } }
         srStt = SpeechRecognizerStt(this).apply {
@@ -219,7 +228,7 @@ class PttService : Service() {
         val t = lastTranscript
         if (t.isBlank()) { flash("Nothing to retry"); return }
         if (state != State.IDLE && state != State.SPEAKING) { flash("…finish the current reply first"); return }
-        gateway.cancel(); tts.stop()   // SPEAKING may still be mid-stream
+        transport.cancel(); tts.stop()   // SPEAKING may still be mid-stream
         turnId++
         handleTranscript(t, turnId)
     }
@@ -462,9 +471,12 @@ class PttService : Service() {
                 var chunkSafe = true
                 var chunkedLen = 0
 
-                val full = gateway.chatStream(t, imgB64, onStatus = { tool ->
-                    // Agent is running a tool before it starts writing — surface it on the Thinking screen.
-                    main.post { if (gen == turnId && state == State.THINKING) ui(State.THINKING, "THINKING", "🔧  $tool", "“$t”") }
+                val full = transport.chatStream(t, imgB64, onStatus = { tool ->
+                    // Live agent activity, surfaced on the Thinking screen. A blank name means "no
+                    // current tool" (the socket sends that after a dropped-event gap), so fall back to
+                    // the plain wording rather than showing a bare wrench.
+                    val status = if (tool.isBlank()) "⏳  Thinking…" else "🔧  $tool"
+                    main.post { if (gen == turnId && state == State.THINKING) ui(State.THINKING, "THINKING", status, "“$t”") }
                 }) { delta ->
                     if (gen != turnId) return@chatStream      // canceled mid-stream: stop updating/speaking
                     sb.append(delta); streamAccum = sb.toString()
@@ -551,7 +563,7 @@ class PttService : Service() {
 
     /** Stop audio (and any in-flight stream) but keep the reply on screen. */
     private fun onMute() {
-        gateway.cancel()
+        transport.cancel()
         tts.stop()
         if (streamAccum.isNotBlank()) {
             // Whatever arrived so far, in both forms (a mute after the stream finished re-derives the same values).
@@ -615,8 +627,8 @@ class PttService : Service() {
             // recognizer + gateway call. SPEAKING: cancel the stream and stop audio. Dropping the socket is
             // all HTTP offers — slash commands like /stop aren't honoured on this ingress (verified).
             State.LISTENING -> cancelMic()
-            State.THINKING -> { if (usingRecognizer) srStt.cancel(); gateway.cancel() }
-            State.SPEAKING -> { gateway.cancel(); tts.stop() }
+            State.THINKING -> { if (usingRecognizer) srStt.cancel(); transport.cancel() }
+            State.SPEAKING -> { transport.cancel(); tts.stop() }
             else -> {}
         }
         done()
