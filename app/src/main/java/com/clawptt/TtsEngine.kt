@@ -12,6 +12,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import java.util.concurrent.TimeUnit
 import java.io.File
 
 /**
@@ -40,7 +41,7 @@ class TtsEngine(private val ctx: Context, private val cfg: Config) {
     private val synthPool = java.util.concurrent.Executors.newFixedThreadPool(2) { r ->
         Thread(r, "clawptt-tts-synth").apply { isDaemon = true }
     }
-    private val chunkQueue = java.util.concurrent.LinkedBlockingQueue<ChunkItem>()
+    @Volatile private var chunkQueue = java.util.concurrent.LinkedBlockingQueue<ChunkItem>()
     @Volatile private var playThread: Thread? = null
     private val chunkSeq = java.util.concurrent.atomic.AtomicInteger(0)
     private val pendingChunk = StringBuilder()          // accumulates until MIN_CHUNK_CHARS
@@ -61,6 +62,10 @@ class TtsEngine(private val ctx: Context, private val cfg: Config) {
     // starts; BUFFER = AudioTrack cushion that absorbs network stalls on cellular / long replies.
     /** Don't spend a whole request on a fragment; ~one short sentence is the sweet spot. */
     private val MIN_CHUNK_CHARS = 80
+    /** No chunk for this long means the turn is over (or broken) — exit rather than park forever. */
+    private val IDLE_EXIT_MS = 120_000L
+    /** Ceiling on waiting for one chunk's synthesis. */
+    private val CHUNK_WAIT_MS = 90_000L
     private val PREBUFFER_MS = 1200L
     private val BUFFER_MS = 5000
 
@@ -166,28 +171,46 @@ class TtsEngine(private val ctx: Context, private val cfg: Config) {
         }
     }
 
-    /** Plays completed chunks strictly in order; the last item fires [onDone]. */
+    /**
+     * Plays completed chunks strictly in order; the end marker fires [onDone].
+     *
+     * `@Synchronized` is load-bearing: an unsynchronised `playThread != null` check let two consumers
+     * race onto one queue. They then split the stream between them, and whichever one did not get the
+     * end marker parked on `take()` forever — leaving the UI stuck on "Speaking…" with the audio long
+     * finished, and `stop()` able to interrupt only the one thread it had a handle on.
+     */
+    @Synchronized
     private fun startPlaybackThread() {
-        if (playThread != null) return
-        val t = Thread({
-            val gen = chunkGen
-            try {
-                while (true) {
-                    val item = chunkQueue.take()
-                    if (item.gen != gen || gen != chunkGen) continue      // stale: stop() moved on
-                    if (item.last) { onDone?.invoke(); break }
-                    val f = runCatching { item.future?.get() }.getOrNull() ?: continue
-                    if (gen != chunkGen) break
-                    playFileBlocking(f)
-                }
-            } catch (_: InterruptedException) {
-                // stop() interrupted us; nothing to clean beyond what stop() already did.
-            } finally {
-                playThread = null
-            }
-        }, "clawptt-tts-play").apply { isDaemon = true }
+        if (playThread?.isAlive == true) return
+        val q = chunkQueue
+        val gen = chunkGen
+        val t = Thread({ runPlayback(q, gen) }, "clawptt-tts-play").apply { isDaemon = true }
         playThread = t
         t.start()
+    }
+
+    private fun runPlayback(q: java.util.concurrent.LinkedBlockingQueue<ChunkItem>, gen: Int) {
+        var fired = false
+        try {
+            while (true) {
+                // Superseded by stop(), which swaps the queue out from under us.
+                if (gen != chunkGen || q !== chunkQueue) return
+                // Bounded wait, never take(): a lost end marker must not strand the turn forever.
+                val item = q.poll(IDLE_EXIT_MS, TimeUnit.MILLISECONDS) ?: return
+                if (item.gen != gen) continue
+                if (item.last) { fired = true; if (gen == chunkGen) onDone?.invoke(); return }
+                val f = runCatching { item.future?.get(CHUNK_WAIT_MS, TimeUnit.MILLISECONDS) }.getOrNull()
+                    ?: continue
+                if (gen != chunkGen || q !== chunkQueue) return
+                playFileBlocking(f)
+            }
+        } catch (_: InterruptedException) {
+            // stop() interrupted us; it owns the teardown.
+        } finally {
+            // Whatever went wrong, never leave the caller believing we are still speaking.
+            if (!fired && gen == chunkGen) runCatching { onDone?.invoke() }
+            synchronized(this) { if (playThread === Thread.currentThread()) playThread = null }
+        }
     }
 
     /** MediaPlayer playback that returns only when the clip finishes, for ordered chunk playback. */
@@ -200,7 +223,10 @@ class TtsEngine(private val ctx: Context, private val cfg: Config) {
             prepare(); start()
         }
         player = mp
-        runCatching { done.await() }
+        // Bounded: a MediaPlayer that never reports completion (or error) would otherwise park the
+        // whole playback queue. Clip length plus slack is a generous ceiling.
+        val waitMs = (runCatching { mp.duration }.getOrNull()?.toLong() ?: 0L).coerceAtLeast(0L) + 15_000L
+        runCatching { done.await(waitMs, TimeUnit.MILLISECONDS) }
         runCatching { mp.release() }
         if (player === mp) player = null
         runCatching { f.delete() }
@@ -411,8 +437,10 @@ class TtsEngine(private val ctx: Context, private val cfg: Config) {
         // synthesis results discard themselves rather than playing after the user pressed Stop.
         chunkGen++
         synchronized(pendingChunk) { pendingChunk.setLength(0) }
-        chunkQueue.forEach { runCatching { it.future?.cancel(true) } }
-        chunkQueue.clear()
+        val old = chunkQueue
+        chunkQueue = java.util.concurrent.LinkedBlockingQueue()   // orphans any consumer still on `old`
+        old.forEach { runCatching { it.future?.cancel(true) } }
+        old.clear()
         playThread?.interrupt(); playThread = null
         runCatching { tts?.stop() }
         player?.let { runCatching { it.stop(); it.release() } }
