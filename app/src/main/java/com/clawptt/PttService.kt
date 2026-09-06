@@ -57,6 +57,12 @@ class PttService : Service() {
         const val ACTION_WS_UNPAIR = "com.clawptt.WS_UNPAIR"     // Settings: forget identity + tokens
         /** Broadcast when the gateway socket's state changes; extras `wsState`, `wsDetail`. */
         const val ACTION_WS_STATE = "com.clawptt.WS_STATE"
+        /**
+         * Live agent tool activity; extra `tool` (blank = none). Deliberately its own action rather
+         * than a phase in ACTION_STATE: a tool can run *after* the agent has started writing, so
+         * this must be able to update the status strip without disturbing the streaming reply.
+         */
+        const val ACTION_TOOL = "com.clawptt.TOOL"
         private const val CHANNEL = "clawptt"
         private const val CHANNEL_REPLY = "clawptt_replies"
         private const val NOTIF_ID = 42
@@ -82,6 +88,13 @@ class PttService : Service() {
     @Volatile private var lastShown = ""
     @Volatile private var lastTranscript = ""
     @Volatile private var streamAccum = ""
+    /**
+     * Set when the user stops a turn that is still streaming. The socket transport returns *normally*
+     * with whatever text arrived (an abort is not an error there), so without this the worker would
+     * treat an interrupted turn as a completed one and start speaking it — the HTTP path never had to
+     * handle that, because cancelling made the SSE read throw and the catch classified it as cancelled.
+     */
+    @Volatile private var interrupted = false
     // Last live UI state, replayed to a page that attaches mid-turn (it misses the first broadcast).
     @Volatile private var lastPhase = ""
     @Volatile private var lastStatus = ""
@@ -161,6 +174,10 @@ class PttService : Service() {
             clientMode = "ui",
             // The final scope set on day one: a later upgrade would force a fresh pairing approval.
             scopes = listOf("operator.read", "operator.write", "operator.talk"),
+            // Live tool activity is gated on this: without it the gateway never registers this
+            // connection as a recipient for a run's tool events, and none are sent. Unlike scopes,
+            // caps are NOT part of the signed device payload, so adding it doesn't re-trigger pairing.
+            caps = listOf("tool-events", "agent-kind"),
         ).apply {
             onStateChange = { st, d ->
                 main.post {
@@ -230,6 +247,7 @@ class PttService : Service() {
         if (state != State.IDLE && state != State.SPEAKING) { flash("…finish the current reply first"); return }
         transport.cancel(); tts.stop()   // SPEAKING may still be mid-stream
         turnId++
+        warmSocket()
         handleTranscript(t, turnId)
     }
 
@@ -240,6 +258,7 @@ class PttService : Service() {
         if (state != State.IDLE) { flash("…finish the current reply first"); return }
         if (!cfg.isConfigured) { flash("⚠️  Set gateway URL + token in ClawPTT"); return }
         turnId++                       // new turn; handleTranscript broadcasts THINKING + streams
+        warmSocket()
         handleTranscript(t, turnId)
     }
 
@@ -369,6 +388,7 @@ class PttService : Service() {
         // failure has already flashed; don't paint LISTENING over it.
         if (!openMic()) return
         turnId++                          // begin a new turn; orphans any prior in-flight worker
+        warmSocket()                      // handshake overlaps the recording instead of following it
         main.removeCallbacks(dismissRunnable)
         // The hold is confirmed — surface the listening panel now (nothing was shown before this point).
         if (!attached) showPanel()
@@ -387,6 +407,7 @@ class PttService : Service() {
             return
         }
         turnId++
+        warmSocket()
         main.removeCallbacks(dismissRunnable)
         showPanel("VISION", "👁  Vision…")   // always show the panel so the preview is visible
         ui(State.LISTENING, "VISION", "👁  Vision…", "")   // state stays LISTENING (release path), phase VISION
@@ -435,7 +456,7 @@ class PttService : Service() {
     private fun handleTranscript(t: String, gen: Int) {
         if (gen != turnId) return                          // turn was canceled during transcription
         if (t.isBlank()) { flash("…didn't catch that"); return }
-        lastTranscript = t; streamAccum = ""; cachedAudio = null
+        lastTranscript = t; streamAccum = ""; cachedAudio = null; interrupted = false
         val vision = visionTurn
         // A plain (voice/typed/retried) turn owns no fresh photo: drop any path a prior vision turn left on
         // the bubble so its live broadcasts don't re-attach it (persistence gets image = null anyway).
@@ -458,7 +479,10 @@ class PttService : Service() {
                 if (vision) main.post { if (gen == turnId) ui(State.THINKING, "THINKING", "⏳  Thinking…", "“$t”", userImg = newImgPath) }
                 val sb = StringBuilder()
                 val sentenceBuf = StringBuilder()
-                val chunkTts = cfg.speakAloud && cfg.ttsMode == Config.TtsMode.SYSTEM && tts.isReady()
+                // Chunk whenever the engine can start speaking before the whole reply exists: the
+                // system engine queues utterances itself, and buffered network providers are now
+                // synthesized sentence-by-sentence so audio starts while the agent is still writing.
+                val chunkTts = cfg.speakAloud && tts.supportsChunking()
                 var announced = false
                 var lastDisplay = 0L
                 // Streaming-safety for chunked TTS: a delta may carry a partial `[[tts:…` tag or a MEDIA: line,
@@ -472,11 +496,13 @@ class PttService : Service() {
                 var chunkedLen = 0
 
                 val full = transport.chatStream(t, imgB64, onStatus = { tool ->
-                    // Live agent activity, surfaced on the Thinking screen. A blank name means "no
-                    // current tool" (the socket sends that after a dropped-event gap), so fall back to
-                    // the plain wording rather than showing a bare wrench.
-                    val status = if (tool.isBlank()) "⏳  Thinking…" else "🔧  $tool"
-                    main.post { if (gen == turnId && state == State.THINKING) ui(State.THINKING, "THINKING", status, "“$t”") }
+                    // Broadcast tool activity on its own channel. It must NOT be gated on THINKING:
+                    // agents routinely write a sentence, then call a tool, then keep writing, and by
+                    // then the state is SPEAKING. A blank name clears the line.
+                    main.post {
+                        if (gen == turnId) sendBroadcast(Intent(ACTION_TOOL).setPackage(packageName)
+                            .putExtra("tool", tool))
+                    }
                 }) { delta ->
                     if (gen != turnId) return@chatStream      // canceled mid-stream: stop updating/speaking
                     sb.append(delta); streamAccum = sb.toString()
@@ -511,6 +537,10 @@ class PttService : Service() {
                 main.post { if (announced) streamText(fullClean) else answerBroadcast("SPEAKING", fullClean) }
 
                 when {
+                    // Stopped mid-stream: keep and show what arrived, but never begin speaking it.
+                    // tts.stop() again because a chunked sentence may have been queued between the
+                    // button press and this point.
+                    interrupted -> { tts.stop(); main.post { enterRead() } }
                     !cfg.speakAloud -> {
                         main.post { enterRead() }                                          // text now; audio in background
                         if (cfg.preGenAudio && isNetworkTts()) cachedAudio = tts.fetchToCache(spoken)
@@ -562,7 +592,22 @@ class PttService : Service() {
     }
 
     /** Stop audio (and any in-flight stream) but keep the reply on screen. */
+    /**
+     * Opens the gateway socket while the user is still speaking.
+     *
+     * The handshake (TLS + connect frame + Ed25519 proof) costs ~2s on a cold socket, and it used to
+     * land *after* transcription — pure dead time. Started at button-press it overlaps the recording
+     * and is almost always finished before the transcript exists. Fire-and-forget on its own thread:
+     * `ensureConnected` blocks, and the single-threaded worker is about to be busy with STT.
+     */
+    private fun warmSocket() {
+        if (cfg.transport != Config.Transport.WS) return
+        Thread({ runCatching { wsOperator.ensureConnected() } }, "clawptt-ws-warm")
+            .apply { isDaemon = true }.start()
+    }
+
     private fun onMute() {
+        interrupted = true          // the worker must not speak a turn the user just stopped
         transport.cancel()
         tts.stop()
         if (streamAccum.isNotBlank()) {
@@ -752,6 +797,17 @@ class PttService : Service() {
             .setAutoCancel(true)
             .build()
         getSystemService(NotificationManager::class.java).notify(NOTIF_REPLY_ID, n)
+    }
+
+    /**
+     * The task was swiped away. The service deliberately survives (the side button must keep working
+     * from anywhere), but audio should not outlive the app the user just dismissed — otherwise the
+     * only way to silence it is the notification's Stop.
+     */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        interrupted = true
+        runCatching { tts.stop() }
     }
 
     override fun onDestroy() {

@@ -3,11 +3,17 @@ package com.clawptt
 import android.content.Context
 import android.media.AudioFormat
 import android.media.AudioRecord
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaFormat
+import android.media.MediaMuxer
 import android.media.MediaRecorder
+import android.util.Log
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import org.vosk.Model
@@ -25,6 +31,8 @@ class SttEngine(private val ctx: Context, private val cfg: Config) {
 
     companion object {
         const val SAMPLE_RATE = 16000
+        /** Mono speech at 16 kHz: 32 kbps AAC is transparent for transcription and ~8x smaller than WAV. */
+        private const val AAC_BITRATE = 32000
         fun modelDir(ctx: Context) = File(ctx.filesDir, "vosk-model")
         fun isVoskModelReady(ctx: Context) = isVoskModelReady(modelDir(ctx))
         /** Same readiness check against an arbitrary dir — used to verify a fresh download's staging dir. */
@@ -165,13 +173,120 @@ class SttEngine(private val ctx: Context, private val cfg: Config) {
         }
     }
 
+
+    /**
+     * Encodes the captured PCM to AAC in an MPEG-4 container, for upload instead of raw WAV.
+     *
+     * The dominant cost of a voice turn was shipping uncompressed 16 kHz WAV *after* the button was
+     * released — a 20 s utterance is ~656 KB and took seconds to upload. The same audio as 32 kbps
+     * mono AAC is ~80 KB, at **unchanged sample rate**, so transcription accuracy is untouched; only
+     * the bytes on the wire shrink. Encoding is far faster than real time (a few hundred ms for a
+     * long clip), so it is a large net win.
+     *
+     * Returns null if anything goes wrong; the caller falls back to WAV rather than losing the turn.
+     */
+    private fun pcmToM4a(pcm: ByteArray, sr: Int): File? {
+        if (pcm.isEmpty()) return null
+        val out = File(ctx.cacheDir, "stt.m4a")
+        var codec: MediaCodec? = null
+        var muxer: MediaMuxer? = null
+        var muxing = false
+        try {
+            val fmt = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sr, 1).apply {
+                setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                setInteger(MediaFormat.KEY_BIT_RATE, AAC_BITRATE)
+                setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 32 * 1024)
+            }
+            val c = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC).apply {
+                configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE); start()
+            }
+            codec = c
+            val m = MediaMuxer(out.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            muxer = m
+
+            val info = MediaCodec.BufferInfo()
+            var track = -1
+            var offset = 0
+            var queuedEos = false
+            var done = false
+            // Presentation time must advance by real audio duration; a flat pts makes the clip look
+            // zero-length to decoders and to some transcription backends.
+            fun ptsFor(byteOffset: Int) = byteOffset.toLong() * 1_000_000L / (sr.toLong() * 2L)
+
+            while (!done) {
+                if (!queuedEos) {
+                    val inIdx = c.dequeueInputBuffer(10_000)
+                    if (inIdx >= 0) {
+                        val buf = c.getInputBuffer(inIdx)!!.apply { clear() }
+                        val n = minOf(buf.capacity(), pcm.size - offset)
+                        if (n <= 0) {
+                            c.queueInputBuffer(inIdx, 0, 0, ptsFor(offset), MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            queuedEos = true
+                        } else {
+                            buf.put(pcm, offset, n)
+                            c.queueInputBuffer(inIdx, 0, n, ptsFor(offset), 0)
+                            offset += n
+                        }
+                    }
+                }
+                val outIdx = c.dequeueOutputBuffer(info, 10_000)
+                if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    track = m.addTrack(c.outputFormat); m.start(); muxing = true
+                } else if (outIdx >= 0) {
+                    val enc = c.getOutputBuffer(outIdx)!!
+                    // Codec-config bytes belong to the track format, not the sample stream.
+                    if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0 && info.size > 0 && muxing) {
+                        enc.position(info.offset); enc.limit(info.offset + info.size)
+                        m.writeSampleData(track, enc, info)
+                    }
+                    val eos = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
+                    c.releaseOutputBuffer(outIdx, false)
+                    if (eos) done = true
+                }
+            }
+        } catch (e: Exception) {
+            Log.w("ClawPTT", "AAC encode failed, falling back to WAV: ${e.message}")
+            runCatching { codec?.stop() }; runCatching { codec?.release() }
+            if (muxing) runCatching { muxer?.stop() }
+            runCatching { muxer?.release() }
+            return null
+        }
+        // Order matters: the muxer writes the MP4 index on stop(), so the file is only readable after
+        // this. Checking its length before stopping would accept a truncated clip.
+        runCatching { codec?.stop() }; runCatching { codec?.release() }
+        val stopped = muxing && runCatching { muxer?.stop() }.isSuccess
+        runCatching { muxer?.release() }
+        return if (stopped && out.length() > 0) out else null
+    }
+
     private fun whisper(url: String, auth: String, model: String = "whisper-1"): String {
         val bytes = pcm.toByteArray()
-        android.util.Log.i("ClawPTT", "STT captured ${bytes.size} bytes (~${bytes.size / 2 * 1000L / SAMPLE_RATE}ms) → $url")
-        val wav = pcmToWav(bytes, SAMPLE_RATE)
+        val ms = bytes.size / 2 * 1000L / SAMPLE_RATE
+        // Compress before upload; fall back to WAV if the encoder or the endpoint won't take it.
+        val m4a = pcmToM4a(bytes, SAMPLE_RATE)
+        android.util.Log.i("ClawPTT", "STT captured ${bytes.size} bytes (~${ms}ms)" +
+            (m4a?.let { " → ${it.length()} bytes m4a" } ?: " (wav)") + " → $url")
+        return runCatching { post(url, auth, model, m4a) }
+            .getOrElse { e ->
+                if (m4a == null) throw e
+                // The endpoint rejected the compressed clip (a self-hosted service without a decoder,
+                // say). Retry once as WAV so a turn is never lost to the optimisation.
+                Log.w("ClawPTT", "m4a upload failed (${e.message}); retrying as wav")
+                post(url, auth, model, null)
+            }
+    }
+
+    /** One transcription request. [m4a] null = send the raw PCM as WAV. */
+    private fun post(url: String, auth: String, model: String, m4a: File?): String {
+        val filePart = if (m4a != null) {
+            MultipartBody.Part.createFormData("file", "audio.m4a", m4a.asRequestBody("audio/mp4".toMediaType()))
+        } else {
+            MultipartBody.Part.createFormData("file", "audio.wav",
+                pcmToWav(pcm.toByteArray(), SAMPLE_RATE).toRequestBody("audio/wav".toMediaType()))
+        }
         val body = MultipartBody.Builder().setType(MultipartBody.FORM)
             .addFormDataPart("model", model)
-            .addFormDataPart("file", "audio.wav", wav.toRequestBody("audio/wav".toMediaType()))
+            .addPart(filePart)
             .apply {
                 // Pin the language (default "en") so silent lead-in can't flip the transcript to another
                 // language; temperature 0 makes Whisper less prone to hallucinating stock phrases on silence.

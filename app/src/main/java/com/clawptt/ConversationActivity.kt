@@ -80,7 +80,7 @@ class ConversationActivity : AppCompatActivity() {
     private lateinit var statusRow: LinearLayout
     private lateinit var statusDot: View
     private lateinit var statusLabel: TextView
-    private lateinit var stopBtn: TextView
+    private lateinit var sendBtn: TextView
     private lateinit var input: EditText
     private lateinit var muteIcon: ImageView
     private lateinit var healthDot: View          // gateway reachability, next to the wordmark
@@ -133,6 +133,7 @@ class ConversationActivity : AppCompatActivity() {
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(c: Context?, i: Intent?) {
             if (i == null) return
+            if (i.action == PttService.ACTION_TOOL) { showTool(i.getStringExtra("tool")); return }
             if (i.getBooleanExtra("finishUi", false)) { finish(); return }      // lock gesture: leave for the clock
             if (i.getBooleanExtra("done", false)) { onTurnAborted(); return }  // clear live state, don't dismiss
             pendingUserImage = i.getStringExtra("userImg")?.ifBlank { null }   // vision turn's photo (else null)
@@ -258,20 +259,13 @@ class ConversationActivity : AppCompatActivity() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f); setTextColor(C(R.color.oc_text_tertiary))
             ellipsize = TextUtils.TruncateAt.END; maxLines = 1
         }
-        stopBtn = TextView(this).apply {
-            text = "Stop"; gravity = Gravity.CENTER
-            typeface = Ui.figtreeSemibold(this@ConversationActivity)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f); setTextColor(C(R.color.oc_accent_light))
-            background = Ui.pillStroke(this@ConversationActivity, C(R.color.oc_stroke))
-            setPadding(dp(16f), dp(7f), dp(16f), dp(7f))
-            isClickable = true; setOnClickListener { interruptTurn() }
-        }
         statusRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(22f), dp(10f), dp(22f), dp(16f)); visibility = View.GONE
             addView(statusDot, LinearLayout.LayoutParams(dp(9f), dp(9f)).apply { rightMargin = dp(9f) })
+            // No Stop button here: the input bar's Send becomes Stop for the duration of a turn,
+            // which also leaves the whole strip for the status text (tool names get long).
             addView(statusLabel, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-            addView(stopBtn)
         }
         root.addView(statusRow)
 
@@ -315,14 +309,14 @@ class ConversationActivity : AppCompatActivity() {
                 if (id == EditorInfo.IME_ACTION_SEND) { sendText(); true } else false
             }
         }
-        val sendBtn = TextView(this).apply {
-            text = "Send"; gravity = Gravity.CENTER
+        sendBtn = TextView(this).apply {
+            gravity = Gravity.CENTER
             typeface = Ui.figtreeSemibold(this@ConversationActivity)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f); setTextColor(C(R.color.oc_on_accent))
-            background = Ui.pill(C(R.color.oc_accent))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             setPadding(dp(16f), dp(10f), dp(16f), dp(10f))
-            isClickable = true; setOnClickListener { sendText() }
+            isClickable = true
         }
+        updateSendBtn(interruptible = false)
         val inputBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.BOTTOM
             setPadding(dp(14f), dp(6f), dp(14f), dp(12f))
@@ -476,6 +470,21 @@ class ConversationActivity : AppCompatActivity() {
             }
             setStatus(C(R.color.oc_accent_light), "$label  %d:%02d".format(sec / 60, sec % 60), stop = true)
             statusLabel.postDelayed(this, 500)
+        }
+    }
+
+    /**
+     * Shows live tool activity. During THINKING the ticker picks [currentTool] up on its next tick;
+     * once the reply is streaming (SPEAKING) there is no ticker, so paint it directly — a tool called
+     * mid-reply is exactly the case the phase-based path used to lose.
+     */
+    private fun showTool(tool: String?) {
+        currentTool = tool?.trim()?.ifBlank { null }
+        if (!turnActive) return
+        when (currentPhase) {
+            "THINKING" -> {}   // thinkTick repaints within 500ms
+            "SPEAKING" -> setStatus(C(R.color.oc_accent_light),
+                currentTool?.let { "🔧  $it" } ?: "Speaking…", stop = true)
         }
     }
 
@@ -755,14 +764,38 @@ class ConversationActivity : AppCompatActivity() {
     }
 
     // ---- status strip ----
+    /**
+     * The input bar's one button: **Send** normally, **Stop** while a turn can be interrupted.
+     * Filled accent for the primary action, outlined for the interrupt, so the two never look alike.
+     * Driven from [setStatus]'s `stop` flag, which is already the single source of truth for
+     * "this turn is interruptible".
+     */
+    private fun updateSendBtn(interruptible: Boolean) {
+        if (!::sendBtn.isInitialized) return
+        if (interruptible) {
+            sendBtn.text = "Stop"
+            sendBtn.setTextColor(C(R.color.oc_accent_light))
+            sendBtn.background = Ui.pillStroke(this, C(R.color.oc_stroke))
+            sendBtn.setOnClickListener { interruptTurn() }
+        } else {
+            sendBtn.text = "Send"
+            sendBtn.setTextColor(C(R.color.oc_on_accent))
+            sendBtn.background = Ui.pill(C(R.color.oc_accent))
+            sendBtn.setOnClickListener { sendText() }
+        }
+    }
+
     private fun setStatus(dot: Int, text: String, stop: Boolean) {
         statusRow.removeCallbacks(clearStatusLater)   // a stale MSG auto-clear must not hide this newer status
         statusRow.visibility = View.VISIBLE
         statusDot.background = Ui.pill(dot)
         statusLabel.text = text
-        stopBtn.visibility = if (stop) View.VISIBLE else View.GONE
+        updateSendBtn(interruptible = stop)
     }
-    private fun clearStatus() { statusLabel.removeCallbacks(thinkTick); statusRow.visibility = View.GONE; currentPhase = "" }
+    private fun clearStatus() {
+        statusLabel.removeCallbacks(thinkTick); statusRow.visibility = View.GONE; currentPhase = ""
+        updateSendBtn(interruptible = false)
+    }
 
     private fun scrollToBottom() = scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
 
@@ -882,6 +915,9 @@ class ConversationActivity : AppCompatActivity() {
 
     /** Send the typed message as a turn (no STT); the reply streams back like a voice turn. */
     private fun sendText() {
+        // The button is "Stop" mid-turn, but the keyboard's own send action can still fire; the
+        // service only accepts a typed turn while idle, so this would otherwise vanish silently.
+        if (turnActive) { Toast.makeText(this, "Finish or stop the current turn first", Toast.LENGTH_SHORT).show(); return }
         val t = input.text?.toString()?.trim().orEmpty()
         if (t.isEmpty()) return
         startService(Intent(this, PttService::class.java).setAction(PttService.ACTION_SEND_TEXT).putExtra("text", t))
@@ -902,7 +938,7 @@ class ConversationActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        val f = IntentFilter(PttService.ACTION_STATE)
+        val f = IntentFilter(PttService.ACTION_STATE).apply { addAction(PttService.ACTION_TOOL) }
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(receiver, f, Context.RECEIVER_NOT_EXPORTED)
         else @Suppress("UnspecifiedRegisterReceiverFlag") registerReceiver(receiver, f)
         val wf = IntentFilter(PttService.ACTION_WS_STATE)

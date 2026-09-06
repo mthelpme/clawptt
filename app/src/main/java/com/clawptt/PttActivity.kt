@@ -132,10 +132,10 @@ class PttActivity : Activity() {
         }
     }
 
-    // OpenClaw runs its agent tools server-side and streams nothing during that wait (no tool_calls
-    // over the OpenAI API — verified), so the only honest live signal is elapsed time. Escalate the
-    // wording so a long, silent tool-using turn stays legible. If the gateway ever does surface a
-    // tool name, show that instead.
+    // A real tool name always wins. The escalating wording below is the fallback for the HTTP
+    // transport, which streams no tool activity at all (agent tools run server-side and emit nothing
+    // on that ingress), leaving elapsed time as the only honest signal. Over the WebSocket the
+    // gateway does send tool events, so this ladder is just the gap before the first one arrives.
     private fun updateThinkSub(sec: Long) {
         val sub = thinkSub ?: return
         val tool = currentTool
@@ -154,6 +154,12 @@ class PttActivity : Activity() {
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(c: Context?, i: Intent?) {
             if (i?.getBooleanExtra("done", false) == true) { finish(); return }
+            // Live tool activity, on its own action so it can land mid-reply without re-rendering.
+            if (i?.action == PttService.ACTION_TOOL) {
+                currentTool = i.getStringExtra("tool")?.trim()?.ifBlank { null }
+                updateThinkSub((SystemClock.elapsedRealtime() - thinkStart) / 1000)
+                return
+            }
             // Vision: the service asks us to snap the still on button-release, without re-rendering
             // (which would tear down the open camera before we can capture).
             if (i?.getBooleanExtra("visionCapture", false) == true) { captureStill(i.getIntExtra("turn", 0)); return }
@@ -841,7 +847,7 @@ class PttActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        val f = IntentFilter(PttService.ACTION_STATE)
+        val f = IntentFilter(PttService.ACTION_STATE).apply { addAction(PttService.ACTION_TOOL) }
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(receiver, f, Context.RECEIVER_NOT_EXPORTED)
         else @Suppress("UnspecifiedRegisterReceiverFlag") registerReceiver(receiver, f)
         // Back mid-VISION: onPause closed the camera but the TextureView survived (only render() drops it).

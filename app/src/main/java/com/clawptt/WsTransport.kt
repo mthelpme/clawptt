@@ -70,6 +70,7 @@ class WsTransport(private val cfg: Config, private val ws: WsClient) : ChatTrans
             if (imageB64 != null) attachment(imageB64)?.let { put("attachments", JSONArray().put(it)) }
         }
 
+        Log.i(TAG, "chat.send run=${runId.take(8)} sk=$sessionKey img=${imageB64 != null}")
         try {
             when (val res = ws.request("chat.send", params, timeoutMs = 30_000)) {
                 is WsClient.Result.Ok -> {
@@ -110,15 +111,22 @@ class WsTransport(private val cfg: Config, private val ws: WsClient) : ChatTrans
 
     /** Real server-side abort, not just a dropped socket. */
     override fun cancel() {
-        val r = run ?: return
+        val r = run
+        if (r == null) {
+            // Nothing in flight: the reply already finished, so Stop only stops playback. This is the
+            // common case for pressing Stop while the answer is being spoken.
+            Log.i(TAG, "cancel: no run in flight (nothing to abort server-side)")
+            return
+        }
         // Release the waiting caller immediately; the abort itself is best-effort.
         r.terminal = r.terminal ?: "aborted"
         r.done.countDown()
         Thread({
-            ws.request("chat.abort", JSONObject().apply {
+            val res = ws.request("chat.abort", JSONObject().apply {
                 put("sessionKey", r.sessionKey)
                 put("runId", r.runId)
             }, timeoutMs = 8_000)
+            Log.i(TAG, "chat.abort run=${r.runId.take(8)} -> $res")
         }, "clawptt-abort").apply { isDaemon = true }.start()
     }
 
@@ -127,11 +135,23 @@ class WsTransport(private val cfg: Config, private val ws: WsClient) : ChatTrans
     // ---------------------------------------------------------------------------------------------
 
     private fun onEvent(name: String, payload: JSONObject) {
-        val r = run ?: return
+        val r = run
+        if (r == null) { if (name == "agent") Log.i(TAG, "ev $name dropped: no active run"); return }
         // `chat` and `agent` events fan out for EVERY session on this connection, so both the session
         // and the run have to match or one thread's turn would render into another's.
-        if (payload.optString("sessionKey") != r.sessionKey) return
-        if (payload.optString("runId") != r.runId) return
+        val sk = payload.optString("sessionKey")
+        val rid = payload.optString("runId")
+        if (sk != r.sessionKey || rid != r.runId) {
+            // Loud on purpose: a key/run mismatch silently drops the whole stream, which is exactly
+            // the failure mode where tool activity "just doesn't appear".
+            if (name == "agent") Log.i(TAG, "ev agent dropped: sk='${sk}' vs '${r.sessionKey}', run='${rid.take(8)}' vs '${r.runId.take(8)}'")
+            return
+        }
+        if (name == "agent") {
+            val d = payload.optJSONObject("data")
+            Log.i(TAG, "ev agent stream=${payload.optString("stream")} kind=${d?.optString("kind")} " +
+                "phase=${d?.optString("phase")} title=${d?.optString("title")?.take(40)}")
+        }
         when (name) {
             "chat" -> onChat(r, payload)
             "agent" -> onAgent(r, payload)
@@ -197,9 +217,17 @@ class WsTransport(private val cfg: Config, private val ws: WsClient) : ChatTrans
     }
 
     /**
-     * Live tool activity, from the `item` stream rather than the raw `tool` stream. `item` needs no
-     * capability (it's a full fanout), already carries a formatted `title` like "web_search …", and
-     * omits tool arguments and results entirely — which the raw stream ships uncapped.
+     * Live tool activity.
+     *
+     * Reads the **`tool`** stream, which requires the `tool-events` capability at connect: without
+     * it the gateway never registers this connection as a recipient and sends nothing. (The `item`
+     * stream looked like a cap-free alternative on paper, but observing a real run showed only
+     * `lifecycle`, `run_status` and `assistant` arriving — no `item` at all — so the raw stream it
+     * is.) Phases are `start | input_delta | update | review | result`.
+     *
+     * `start` carries `name` and the (redacted but **uncapped**) `args`; `meta` — the pretty
+     * "<tool> <detail>" suffix — only appears on `result`. So we build the label ourselves and
+     * truncate hard: tool arguments can be a whole file body, and this lands on a 480px strip.
      */
     private fun onAgent(r: Run, payload: JSONObject) {
         val stream = payload.optString("stream")
@@ -208,21 +236,51 @@ class WsTransport(private val cfg: Config, private val ws: WsClient) : ChatTrans
             runCatching { r.onStatus?.invoke("") }
             return
         }
-        if (stream != "item") return
         if (payload.optBoolean("isHeartbeat", false)) return
         val data = payload.optJSONObject("data") ?: return
-        if (data.optString("kind") != "tool") return
-        // `update` is the chatty phase (non-exec tool progress isn't throttled server-side) and adds
-        // nothing to a one-line indicator.
-        if (data.optString("phase") == "update") return
-        val title = data.optString("title").ifBlank { data.optString("name") }
-        if (title.isBlank()) return
 
-        // Coalesce: item events for tools are explicitly not paced by the gateway.
+        val label = when (stream) {
+            "tool" -> when (data.optString("phase")) {
+                // `update`/`input_delta` are the chatty phases (non-exec tool progress isn't throttled
+                // server-side) and add nothing to a one-line indicator.
+                "start" -> data.optString("name").ifBlank { null }?.let { n ->
+                    argHint(data.optJSONObject("args"))?.let { "$n: $it" } ?: n
+                }
+                "result" -> data.optString("name").ifBlank { null }?.let { n ->
+                    data.optString("meta").ifBlank { null }?.let { "$n: $it" } ?: n
+                }
+                else -> null
+            }
+            // Kept in case a gateway build does fan these out — `title` is already formatted.
+            "item" -> if (data.optString("kind") == "tool" && data.optString("phase") != "update")
+                data.optString("title").ifBlank { data.optString("name") }.ifBlank { null } else null
+            else -> null
+        } ?: return
+
+        // Coalesce: tool events are explicitly not paced by the gateway's text throttle.
         val now = System.currentTimeMillis()
         if (now - r.lastStatusAt < STATUS_COALESCE_MS) return
         r.lastStatusAt = now
-        runCatching { r.onStatus?.invoke(title.take(TITLE_MAX)) }
+        runCatching { r.onStatus?.invoke(label.take(TITLE_MAX)) }
+    }
+
+    /**
+     * A short, safe hint from a tool's arguments — the first plausibly-descriptive string value.
+     * Never the whole object: `args` has no length cap on the wire and may carry a file body.
+     */
+    private fun argHint(args: JSONObject?): String? {
+        if (args == null) return null
+        for (key in ARG_KEYS) {
+            val v = args.optString(key).ifBlank { null } ?: continue
+            return v.replace('\n', ' ').trim().take(ARG_MAX)
+        }
+        // Fall back to the first short string field rather than guessing a key name.
+        val it = args.keys()
+        while (it.hasNext()) {
+            val v = args.optString(it.next()).ifBlank { null } ?: continue
+            if (v.length <= ARG_MAX * 2) return v.replace('\n', ' ').trim().take(ARG_MAX)
+        }
+        return null
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -265,5 +323,8 @@ class WsTransport(private val cfg: Config, private val ws: WsClient) : ChatTrans
         private const val TURN_CAP_MS = 5 * 60 * 1000L
         private const val STATUS_COALESCE_MS = 120L
         private const val TITLE_MAX = 64
+        private const val ARG_MAX = 32
+        /** Argument names most likely to describe what a tool is doing, in preference order. */
+        private val ARG_KEYS = listOf("query", "q", "command", "path", "file", "url", "pattern", "text", "name")
     }
 }

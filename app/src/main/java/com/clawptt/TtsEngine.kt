@@ -28,8 +28,26 @@ class TtsEngine(private val ctx: Context, private val cfg: Config) {
     @Volatile private var ready = false
     @Volatile private var pending: String? = null
     @Volatile private var player: MediaPlayer? = null
-    @Volatile private var kokoroCall: okhttp3.Call? = null
+    /** The in-flight network TTS call (streamed or buffered), so [stop] can actually cancel it. */
+    @Volatile private var netCall: okhttp3.Call? = null
     @Volatile private var track: AudioTrack? = null
+
+    // ---- chunked network TTS ------------------------------------------------------------------
+    // Buffered providers (ElevenLabs, and Venice on any non-kokoro model) synthesize the WHOLE reply
+    // before a single byte plays, which on a long answer meant ~8s of silence after the text had
+    // finished streaming. Instead, synthesize sentence-sized chunks as they arrive — the first one is
+    // usually ready while the agent is still writing — and play them back in order.
+    private val synthPool = java.util.concurrent.Executors.newFixedThreadPool(2) { r ->
+        Thread(r, "clawptt-tts-synth").apply { isDaemon = true }
+    }
+    private val chunkQueue = java.util.concurrent.LinkedBlockingQueue<ChunkItem>()
+    @Volatile private var playThread: Thread? = null
+    private val chunkSeq = java.util.concurrent.atomic.AtomicInteger(0)
+    private val pendingChunk = StringBuilder()          // accumulates until MIN_CHUNK_CHARS
+    @Volatile private var chunkGen = 0                  // bumped by stop(): orphans in-flight work
+
+    /** A synthesized clip in playback order, or the end-of-reply marker. */
+    private class ChunkItem(val future: java.util.concurrent.Future<File?>?, val last: Boolean, val gen: Int)
     // Generous timeouts: on cellular we download the WHOLE clip (Venice streaming:false holds the
     // connection during generation), so 30s was too short for long replies. callTimeout caps a
     // truly stuck request. Derived from the shared root [Net.base] (one dispatcher/pool app-wide).
@@ -41,6 +59,8 @@ class TtsEngine(private val ctx: Context, private val cfg: Config) {
 
     // Streaming-PCM jitter buffer (see playPcmStream). PREBUFFER = audio banked before playback
     // starts; BUFFER = AudioTrack cushion that absorbs network stalls on cellular / long replies.
+    /** Don't spend a whole request on a fragment; ~one short sentence is the sweet spot. */
+    private val MIN_CHUNK_CHARS = 80
     private val PREBUFFER_MS = 1200L
     private val BUFFER_MS = 5000
 
@@ -81,6 +101,23 @@ class TtsEngine(private val ctx: Context, private val cfg: Config) {
      * Streaming speak: enqueue a sentence as it arrives (SYSTEM voice). The `last` chunk fires
      * onDone. ElevenLabs speaks the full text once, on the last chunk.
      */
+    /**
+     * True when this engine can start speaking before the whole reply exists — either the Android
+     * system engine (which queues utterances itself) or a buffered network provider we chunk for.
+     * Streaming providers are excluded on purpose: they already begin playing in ~1.3s, and slicing
+     * them into per-sentence requests would only add round trips.
+     */
+    fun supportsChunking(): Boolean = when (cfg.ttsMode) {
+        Config.TtsMode.SYSTEM -> ready
+        Config.TtsMode.ELEVENLABS -> true
+        Config.TtsMode.VENICE -> !streamsPcm()
+        Config.TtsMode.KOKORO -> false            // self-hosted Kokoro already streams PCM
+    }
+
+    /** Whether the Venice config would take the streaming-PCM branch rather than buffering an mp3. */
+    private fun streamsPcm(): Boolean =
+        cfg.veniceModel.contains("kokoro", ignoreCase = true) && !(cfg.bufferOnCellular && metered())
+
     fun enqueue(text: String, last: Boolean) {
         when (cfg.ttsMode) {
             Config.TtsMode.SYSTEM -> {
@@ -88,10 +125,85 @@ class TtsEngine(private val ctx: Context, private val cfg: Config) {
                 val id = if (last) "clawptt_last" else "clawptt_chunk"
                 tts?.speak(text.ifBlank { " " }, TextToSpeech.QUEUE_ADD, null, id)
             }
-            Config.TtsMode.ELEVENLABS -> if (last) speakEleven(text)
             Config.TtsMode.KOKORO -> if (last) speakKokoro(text)
-            Config.TtsMode.VENICE -> if (last) speakVenice(text)
+            Config.TtsMode.ELEVENLABS, Config.TtsMode.VENICE ->
+                if (supportsChunking()) enqueueNetChunk(text, last)
+                else if (last) { if (cfg.ttsMode == Config.TtsMode.VENICE) speakVenice(text) else speakEleven(text) }
         }
+    }
+
+    /**
+     * Buffers text until it is worth a request, then synthesizes it off-thread while playback of the
+     * previous chunk continues. Two synthesis threads so chunk N+1 is being made while chunk N plays.
+     */
+    private fun enqueueNetChunk(text: String, last: Boolean) {
+        synchronized(pendingChunk) {
+            pendingChunk.append(text)
+            val ready = pendingChunk.length >= MIN_CHUNK_CHARS || last
+            if (!ready) return
+            val body = pendingChunk.toString().trim()
+            pendingChunk.setLength(0)
+            val gen = chunkGen
+            if (body.isNotEmpty()) {
+                val n = chunkSeq.incrementAndGet()
+                val f = synthPool.submit<File?> {
+                    if (gen != chunkGen) null else runCatching { synthChunk(body, n) }.getOrNull()
+                }
+                chunkQueue.put(ChunkItem(f, last = false, gen = gen))
+            }
+            if (last) chunkQueue.put(ChunkItem(null, last = true, gen = gen))
+        }
+        startPlaybackThread()
+    }
+
+    /** One chunk to its own file — concurrent synthesis can't share a filename. */
+    private fun synthChunk(text: String, n: Int): File? {
+        val out = File(ctx.cacheDir, "tts_chunk_$n")
+        return when (cfg.ttsMode) {
+            Config.TtsMode.VENICE -> download(veniceReq(text), out)
+            Config.TtsMode.ELEVENLABS -> download(elevenReq(text), out)
+            else -> null
+        }
+    }
+
+    /** Plays completed chunks strictly in order; the last item fires [onDone]. */
+    private fun startPlaybackThread() {
+        if (playThread != null) return
+        val t = Thread({
+            val gen = chunkGen
+            try {
+                while (true) {
+                    val item = chunkQueue.take()
+                    if (item.gen != gen || gen != chunkGen) continue      // stale: stop() moved on
+                    if (item.last) { onDone?.invoke(); break }
+                    val f = runCatching { item.future?.get() }.getOrNull() ?: continue
+                    if (gen != chunkGen) break
+                    playFileBlocking(f)
+                }
+            } catch (_: InterruptedException) {
+                // stop() interrupted us; nothing to clean beyond what stop() already did.
+            } finally {
+                playThread = null
+            }
+        }, "clawptt-tts-play").apply { isDaemon = true }
+        playThread = t
+        t.start()
+    }
+
+    /** MediaPlayer playback that returns only when the clip finishes, for ordered chunk playback. */
+    private fun playFileBlocking(f: File) {
+        val done = java.util.concurrent.CountDownLatch(1)
+        val mp = MediaPlayer().apply {
+            setDataSource(f.absolutePath)
+            setOnCompletionListener { done.countDown() }
+            setOnErrorListener { _, _, _ -> done.countDown(); true }
+            prepare(); start()
+        }
+        player = mp
+        runCatching { done.await() }
+        runCatching { mp.release() }
+        if (player === mp) player = null
+        runCatching { f.delete() }
     }
 
     /**
@@ -116,7 +228,7 @@ class TtsEngine(private val ctx: Context, private val cfg: Config) {
             .addHeader("Content-Type", "application/json")
             .post(payload.toRequestBody("application/json".toMediaType()))
             .build()
-        val call = http.newCall(req); kokoroCall = call
+        val call = http.newCall(req); netCall = call
         call.execute().use { resp ->
             if (!resp.isSuccessful) throw RuntimeException("Kokoro HTTP ${resp.code}")
             playPcmStream(resp.body!!.byteStream(), 24000, 1)
@@ -146,7 +258,7 @@ class TtsEngine(private val ctx: Context, private val cfg: Config) {
             .addHeader("Content-Type", "application/json")
             .post(payload.toRequestBody("application/json".toMediaType()))
             .build()
-        val call = http.newCall(req); kokoroCall = call   // reuse the stream-cancel handle for stop()
+        val call = http.newCall(req); netCall = call
         val t0 = System.currentTimeMillis()
         call.execute().use { resp ->
             if (!resp.isSuccessful) throw RuntimeException("Venice HTTP ${resp.code}: ${resp.body?.string()?.take(160)}")
@@ -245,7 +357,9 @@ class TtsEngine(private val ctx: Context, private val cfg: Config) {
 
     private fun download(req: Request, out: File): File {
         val t0 = System.currentTimeMillis()
-        http.newCall(req).execute().use { resp ->
+        // Tracked: an untracked call made Stop a no-op until the download finished and started playing.
+        val call = http.newCall(req); netCall = call
+        call.execute().use { resp ->
             android.util.Log.i("ClawPTT", "TTS ${req.url} -> HTTP ${resp.code} in ${System.currentTimeMillis() - t0}ms")
             if (!resp.isSuccessful) throw RuntimeException("TTS HTTP ${resp.code}: ${resp.body?.string()?.take(160)}")
             out.outputStream().use { resp.body!!.byteStream().copyTo(it) }
@@ -293,13 +407,23 @@ class TtsEngine(private val ctx: Context, private val cfg: Config) {
     }
 
     fun stop() {
+        // Orphan any in-flight chunk work first: the generation bump makes queued and running
+        // synthesis results discard themselves rather than playing after the user pressed Stop.
+        chunkGen++
+        synchronized(pendingChunk) { pendingChunk.setLength(0) }
+        chunkQueue.forEach { runCatching { it.future?.cancel(true) } }
+        chunkQueue.clear()
+        playThread?.interrupt(); playThread = null
         runCatching { tts?.stop() }
         player?.let { runCatching { it.stop(); it.release() } }
         player = null
-        runCatching { kokoroCall?.cancel() }
+        runCatching { netCall?.cancel() }
         track?.let { runCatching { it.pause(); it.flush(); it.stop(); it.release() } }
         track = null
     }
 
-    fun shutdown() { stop(); tts?.shutdown(); tts = null }
+    fun shutdown() {
+        runCatching { synthPool.shutdownNow() }
+        stop(); tts?.shutdown(); tts = null
+    }
 }
