@@ -20,12 +20,15 @@ interface ChatTransport {
     /**
      * Sends [userText] (with an optional base64 JPEG for a vision turn) and streams the reply.
      * [onStatus] receives a short label for live agent activity — a tool name/title — for the
-     * "🔧 …" line. [onDelta] receives incremental text.
+     * "🔧 …" line. [onDelta] receives incremental text. [onImage] receives the local path of an image
+     * the agent sent back (a generated picture, say); only the socket transport can produce these,
+     * since the HTTP surface has no way to return media.
      */
     fun chatStream(
         userText: String,
         imageB64: String? = null,
         onStatus: (String) -> Unit = {},
+        onImage: (String) -> Unit = {},
         onDelta: (String) -> Unit,
     ): String
 

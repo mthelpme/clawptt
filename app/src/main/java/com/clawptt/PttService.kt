@@ -63,6 +63,8 @@ class PttService : Service() {
          * this must be able to update the status strip without disturbing the streaming reply.
          */
         const val ACTION_TOOL = "com.clawptt.TOOL"
+        const val ACTION_IMAGE = "com.clawptt.IMAGE"   // agent-generated picture attached to the last reply
+        const val ACTION_LATE_REPLY = "com.clawptt.LATE_REPLY"  // reply that arrived outside any turn
         private const val CHANNEL = "clawptt"
         private const val CHANNEL_REPLY = "clawptt_replies"
         private const val NOTIF_ID = 42
@@ -192,7 +194,28 @@ class PttService : Service() {
                 }
             }
         }
-        wsTransport = WsTransport(cfg, wsOperator)
+        wsTransport = WsTransport(this, cfg, wsOperator).also { t ->
+            // An async skill (image generation) finishes long after the turn that asked for it, in a
+            // run of its own. Persist it like any other reply and show it; deliberately silent —
+            // an unprompted burst of speech minutes later would be startling, and the picture is
+            // the point. The usual "you walked away" notification still applies.
+            t.onOutOfBand = { text ->
+                if (text.isNotBlank()) {
+                    val shown = stripMarkdown(ReplyText.split(text).display)
+                    Conversation.add(this, cfg.sessionKey, Conversation.ASSISTANT, shown)
+                    main.post {
+                        sendBroadcast(Intent(ACTION_LATE_REPLY).setPackage(packageName)
+                            .putExtra("body", shown))
+                        if (cfg.notifyReplies && !attached) notifyReply(lastTranscript, shown)
+                    }
+                }
+            }
+            t.onOutOfBandImage = { path ->
+                Conversation.attachImage(this, cfg.sessionKey, path)
+                main.post { sendBroadcast(Intent(ACTION_IMAGE).setPackage(packageName)
+                    .putExtra("path", path)) }
+            }
+        }
         tts = TtsEngine(this, cfg).also { it.init() }
         tts.onDone = { main.post { if (state == State.SPEAKING) enterRead() } }
         srStt = SpeechRecognizerStt(this).apply {
@@ -502,6 +525,14 @@ class PttService : Service() {
                     main.post {
                         if (gen == turnId) sendBroadcast(Intent(ACTION_TOOL).setPackage(packageName)
                             .putExtra("tool", tool))
+                    }
+                }, onImage = { path ->
+                    // Arrives after the reply is stored (see Conversation.attachImage), and possibly
+                    // after the page has moved on — so persist first, then tell the page if it's up.
+                    if (gen == turnId) {
+                        Conversation.attachImage(this, cfg.sessionKey, path)
+                        main.post { sendBroadcast(Intent(ACTION_IMAGE).setPackage(packageName)
+                            .putExtra("path", path)) }
                     }
                 }) { delta ->
                     if (gen != turnId) return@chatStream      // canceled mid-stream: stop updating/speaking

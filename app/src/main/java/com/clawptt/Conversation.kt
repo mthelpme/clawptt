@@ -43,6 +43,27 @@ object Conversation {
         touchIndex(ctx, key, role, text, trimmed.length())
     }
 
+    /**
+     * Attaches an image to the newest assistant message in `key`.
+     *
+     * Inbound pictures land *after* the reply text is stored: the gateway only exposes them in the
+     * durable transcript, which is read once the turn is already finished and spoken. So the record
+     * is amended rather than appended — the picture belongs to that reply's bubble, not to a new one.
+     * No-op if the newest message isn't an assistant reply (the thread moved on).
+     */
+    fun attachImage(ctx: Context, key: String, path: String): Boolean {
+        val arr = JSONArray(prefs(ctx).getString(msgKey(key), "[]"))
+        for (i in arr.length() - 1 downTo 0) {
+            val o = arr.getJSONObject(i)
+            if (o.optString("r") != ASSISTANT) return false
+            if (o.has("img")) continue          // already carries one: this is a second picture
+            o.put("img", path)
+            prefs(ctx).edit().putString(msgKey(key), arr.toString()).apply()
+            return true
+        }
+        return false
+    }
+
     fun all(ctx: Context, key: String): List<Msg> {
         val arr = JSONArray(prefs(ctx).getString(msgKey(key), "[]"))
         return (0 until arr.length()).map {

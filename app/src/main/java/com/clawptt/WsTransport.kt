@@ -20,7 +20,11 @@ import java.util.concurrent.TimeUnit
  * Blocking, per [ChatTransport]: the caller's worker thread waits on a latch while the socket's
  * listener thread feeds deltas in.
  */
-class WsTransport(private val cfg: Config, private val ws: WsClient) : ChatTransport {
+class WsTransport(
+    private val ctx: android.content.Context,
+    private val cfg: Config,
+    private val ws: WsClient,
+) : ChatTransport {
 
     /** State for the one turn currently in flight. */
     private class Run(val runId: String, val sessionKey: String) {
@@ -31,10 +35,29 @@ class WsTransport(private val cfg: Config, private val ws: WsClient) : ChatTrans
         @Volatile var errorKind: String? = null
         @Volatile var onDelta: ((String) -> Unit)? = null
         @Volatile var onStatus: ((String) -> Unit)? = null
+        @Volatile var onImage: ((String) -> Unit)? = null
         @Volatile var lastStatusAt = 0L
     }
 
     @Volatile private var run: Run? = null
+
+    /** Late reply on this session, outside any turn we started — see [outOfBand]. */
+    @Volatile var onOutOfBand: ((String) -> Unit)? = null
+    /** A picture on such a reply, saved locally. */
+    @Volatile var onOutOfBandImage: ((String) -> Unit)? = null
+
+    /** runIds already surfaced out-of-band, so a repeated terminal event can't double-post. */
+    private val seenOutOfBand = object : LinkedHashSet<String>() {
+        override fun add(element: String): Boolean {
+            if (size >= 32) iterator().let { if (it.hasNext()) { it.next(); it.remove() } }
+            return super.add(element)
+        }
+    }
+
+    /** Serialises media sweeps so a slow download can never pile threads up behind a fast talker. */
+    private val media = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "clawptt-media").apply { isDaemon = true }
+    }
 
     init {
         // The socket is shared, so route only what belongs to the active run (see filtering below).
@@ -45,6 +68,7 @@ class WsTransport(private val cfg: Config, private val ws: WsClient) : ChatTrans
         userText: String,
         imageB64: String?,
         onStatus: (String) -> Unit,
+        onImage: (String) -> Unit,
         onDelta: (String) -> Unit,
     ): String {
         if (!ws.ensureConnected()) {
@@ -59,6 +83,7 @@ class WsTransport(private val cfg: Config, private val ws: WsClient) : ChatTrans
         val r = Run(runId, sessionKey).apply {
             this.onDelta = onDelta
             this.onStatus = onStatus
+            this.onImage = onImage
         }
         run = r
 
@@ -135,16 +160,20 @@ class WsTransport(private val cfg: Config, private val ws: WsClient) : ChatTrans
     // ---------------------------------------------------------------------------------------------
 
     private fun onEvent(name: String, payload: JSONObject) {
-        val r = run
-        if (r == null) { if (name == "agent") Log.i(TAG, "ev $name dropped: no active run"); return }
         // `chat` and `agent` events fan out for EVERY session on this connection, so both the session
         // and the run have to match or one thread's turn would render into another's.
+        val r = run
         val sk = payload.optString("sessionKey")
         val rid = payload.optString("runId")
-        if (sk != r.sessionKey || rid != r.runId) {
-            // Loud on purpose: a key/run mismatch silently drops the whole stream, which is exactly
-            // the failure mode where tool activity "just doesn't appear".
-            if (name == "agent") Log.i(TAG, "ev agent dropped: sk='${sk}' vs '${r.sessionKey}', run='${rid.take(8)}' vs '${r.runId.take(8)}'")
+        if (r == null || sk != r.sessionKey || rid != r.runId) {
+            // Not this turn's. That is not automatically noise: an async skill (image generation,
+            // say) answers long after the turn that asked for it, in a run of its own — so a
+            // terminal `chat` event on *this device's* session is a real, late reply.
+            if (name == "chat") outOfBand(sk, rid, payload)
+            // Loud on purpose: a silent drop is exactly the failure mode where activity
+            // "just doesn't appear". `st` is the discriminator when reading a trace.
+            Log.i(TAG, "ev $name unmatched: st=${payload.optString("state")} sk='$sk' " +
+                "run=${rid.take(8)} (active sk='${r?.sessionKey}' run=${r?.runId?.take(8)})")
             return
         }
         if (name == "agent") {
@@ -170,6 +199,8 @@ class WsTransport(private val cfg: Config, private val ws: WsClient) : ChatTrans
             "final" -> {
                 assistantText(payload)?.let { emit(r, it) }
                 r.terminal = "final"; r.done.countDown()
+                // Deliberately after the latch: media must never delay the spoken reply.
+                r.onImage?.let { cb -> sweepInboundMedia(r.sessionKey, cb) }
             }
             "aborted" -> {
                 // Not an error: partial text produced before the abort arrives here.
@@ -283,6 +314,136 @@ class WsTransport(private val cfg: Config, private val ws: WsClient) : ChatTrans
         return null
     }
 
+    /**
+     * A completed reply on this device's session that no turn of ours is waiting for.
+     *
+     * OpenClaw's image generation is asynchronous: the tool returns immediately ("working on it
+     * now…"), the turn ends, and minutes later the finished picture wakes the agent again — a
+     * separate run, with its own runId, carrying the text and the image. Without this the whole
+     * second run is discarded and the picture never lands.
+     *
+     * Scoped to the *current* session key: if the thread has been switched since, the late reply
+     * belongs to a thread that is no longer on screen, and appending it here would misfile it.
+     */
+    private fun outOfBand(sk: String, runId: String, payload: JSONObject) {
+        if (payload.optString("state") != "final") return
+        if (sk.isBlank() || sk != sessionKey()) return
+        synchronized(seenOutOfBand) { if (!seenOutOfBand.add(runId)) return }
+        val text = assistantText(payload).orEmpty()
+        Log.i(TAG, "out-of-band reply on $sk run=${runId.take(8)} chars=${text.length}")
+        runCatching { onOutOfBand?.invoke(text) }
+        sweepInboundMedia(sk) { path -> runCatching { onOutOfBandImage?.invoke(path) } }
+    }
+
+    /**
+     * Fetches any media the agent attached to the reply that just finished, and hands each saved
+     * file to the caller.
+     *
+     * This has to go via `chat.history`, not the event stream: the gateway builds every `chat` event
+     * body as `content: [{type:"text"}]`, so image blocks are simply not on that wire. They exist
+     * only in the durable transcript projection — which is why the official client also refreshes
+     * history the moment a run reaches a terminal state. Same pattern here.
+     *
+     * Runs off the socket's reader thread and after the turn's latch has already been released, so a
+     * slow or failing download costs the reply nothing. Only the terminal `final` path calls it.
+     */
+    private fun sweepInboundMedia(sessionKey: String, cb: (String) -> Unit) {
+        media.execute {
+            val ids = runCatching { latestReplyArtifactIds(sessionKey) }.getOrElse {
+                Log.w(TAG, "media sweep failed: ${it.message}"); return@execute
+            }
+            Log.i(TAG, "media sweep: ${ids.size} image artifact(s) on $sessionKey")
+            for (id in ids.take(MAX_INBOUND_IMAGES)) {
+                val path = runCatching { downloadArtifact(sessionKey, id) }.getOrNull()
+                if (path != null) runCatching { cb(path) }
+                else Log.w(TAG, "artifact $id could not be downloaded")
+            }
+        }
+    }
+
+    /**
+     * artifactIds of the images on the most recent assistant message in this session.
+     *
+     * A generated image arrives as a content block `{type:"image", artifactId, url, mimeType, …}`;
+     * a document arrives wrapped as `{type:"attachment", attachment:{artifactId, kind, …}}`. Videos
+     * are skipped — the chat list renders stills only.
+     */
+    private fun latestReplyArtifactIds(sessionKey: String): List<String> {
+        val params = JSONObject().apply {
+            put("sessionKey", sessionKey)
+            put("agentId", agentId())
+            put("limit", 4)
+            put("maxChars", 2_000)   // we want the blocks, not the prose; keep the frame small
+        }
+        val res = ws.request("chat.history", params, timeoutMs = 15_000)
+        val messages = (res as? WsClient.Result.Ok)?.payload?.optJSONArray("messages") ?: return emptyList()
+        val last = (messages.length() - 1 downTo 0)
+            .mapNotNull { messages.optJSONObject(it) }
+            .firstOrNull { it.optString("role") == "assistant" } ?: return emptyList()
+
+        val content = last.optJSONArray("content") ?: return emptyList()
+        val ids = LinkedHashSet<String>()
+        for (i in 0 until content.length()) {
+            val part = content.optJSONObject(i) ?: continue
+            val id = when (part.optString("type")) {
+                "image" -> part.optString("artifactId")
+                "attachment" -> part.optJSONObject("attachment")
+                    ?.takeIf { it.optString("kind") == "image" }?.optString("artifactId")
+                else -> null
+            }
+            if (!id.isNullOrBlank()) ids.add(id)
+        }
+        return ids.toList()
+    }
+
+    /**
+     * `artifacts.download` answers either inline base64 (`data`) or a short-lived `mediaTicket` URL.
+     * Prefer the inline bytes; the ticketed URL is self-authorising, so it is fetched without a
+     * bearer header — this device may hold only a paired device token, not the shared gateway token.
+     */
+    private fun downloadArtifact(sessionKey: String, artifactId: String): String? {
+        val params = JSONObject().apply {
+            put("sessionKey", sessionKey)
+            put("agentId", agentId())
+            put("artifactId", artifactId)
+        }
+        val res = ws.request("artifacts.download", params, timeoutMs = 30_000)
+        val payload = (res as? WsClient.Result.Ok)?.payload ?: run {
+            Log.w(TAG, "artifacts.download $artifactId -> $res"); return null
+        }
+        val mime = payload.optJSONObject("artifact")?.optString("mimeType").orEmpty()
+        val ext = when {
+            mime.contains("png") -> "png"
+            mime.contains("webp") -> "webp"
+            mime.contains("gif") -> "gif"
+            else -> "jpg"
+        }
+        // Inbound pictures outlive the cache: one stays in its thread until the thread is deleted.
+        val dir = java.io.File(ctx.filesDir, "media").apply { mkdirs() }
+        val out = java.io.File(dir, "inbound_${artifactId.takeLast(24).filter { it.isLetterOrDigit() || it == '_' }}.$ext")
+
+        payload.optString("data").ifBlank { null }?.let { b64 ->
+            val bytes = runCatching { android.util.Base64.decode(b64, android.util.Base64.DEFAULT) }.getOrNull()
+                ?: return null
+            out.writeBytes(bytes)
+            Log.i(TAG, "inbound image ${out.length()}B inline -> ${out.name}")
+            return out.absolutePath
+        }
+        val url = payload.optString("url").ifBlank { null } ?: run {
+            Log.w(TAG, "artifact $artifactId has no bytes and no url"); return null
+        }
+        // Relative to the gateway origin, so a reverse-proxy path prefix survives.
+        val abs = if (url.startsWith("http")) url else cfg.baseUrl.trimEnd('/') + "/" + url.trimStart('/')
+        val req = okhttp3.Request.Builder().url(abs).build()
+        Net.base.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) { Log.w(TAG, "artifact fetch HTTP ${resp.code}"); return null }
+            val bytes = resp.body?.bytes() ?: return null
+            out.writeBytes(bytes)
+            Log.i(TAG, "inbound image ${out.length()}B via ticket -> ${out.name}")
+            return out.absolutePath
+        }
+    }
+
     // ---------------------------------------------------------------------------------------------
     // Identity + attachments
     // ---------------------------------------------------------------------------------------------
@@ -345,6 +506,8 @@ class WsTransport(private val cfg: Config, private val ws: WsClient) : ChatTrans
         private const val TURN_CAP_MS = 5 * 60 * 1000L
         private const val STATUS_COALESCE_MS = 120L
         private const val TITLE_MAX = 64
+        /** A reply with more pictures than this is pathological; don't stall the turn fetching them. */
+        private const val MAX_INBOUND_IMAGES = 4
         private const val ARG_MAX = 32
         /** Argument names most likely to describe what a tool is doing, in preference order. */
         private val ARG_KEYS = listOf("query", "q", "command", "path", "file", "url", "pattern", "text", "name")

@@ -134,6 +134,12 @@ class ConversationActivity : AppCompatActivity() {
         override fun onReceive(c: Context?, i: Intent?) {
             if (i == null) return
             if (i.action == PttService.ACTION_TOOL) { showTool(i.getStringExtra("tool")); return }
+            if (i.action == PttService.ACTION_IMAGE) {
+                i.getStringExtra("path")?.let { attachInboundImage(it) }; return
+            }
+            if (i.action == PttService.ACTION_LATE_REPLY) {
+                i.getStringExtra("body")?.let { addLateReply(it) }; return
+            }
             if (i.getBooleanExtra("finishUi", false)) { finish(); return }      // lock gesture: leave for the clock
             if (i.getBooleanExtra("done", false)) { onTurnAborted(); return }  // clear live state, don't dismiss
             pendingUserImage = i.getStringExtra("userImg")?.ifBlank { null }   // vision turn's photo (else null)
@@ -415,6 +421,7 @@ class ConversationActivity : AppCompatActivity() {
     // ---- seeding from the persisted thread ----
     private fun seed() {
         list.removeAllViews()
+        lastAssistantCard = null
         val msgs = Conversation.all(this, cfg.sessionKey)
         seededCount = msgs.size
         seededScale = cfg.chatTextScale
@@ -700,7 +707,38 @@ class ConversationActivity : AppCompatActivity() {
         list.addView(card, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
             gravity = Gravity.START; topMargin = dp(8f); bottomMargin = dp(2f); rightMargin = dp(14f)  // wider = more response
         })
+        lastAssistantCard = card
         return card
+    }
+
+    /**
+     * Appends a reply that arrived on its own, minutes after the turn that asked for it.
+     *
+     * It gets a normal assistant card — and becomes the newest one, so the picture that follows it
+     * hangs on the right bubble. The store already has it; this only saves a reseed.
+     */
+    private fun addLateReply(text: String) {
+        if (turnActive) return              // a new turn is streaming; its own card owns the page
+        clearPlaceholderIfAny()
+        maybeAddDivider(System.currentTimeMillis())
+        newAssistantCard().addView(answerText(text))
+        scrollToBottom()
+    }
+
+    /**
+     * Shows a picture the agent generated, on the reply it belongs to.
+     *
+     * It arrives once the turn is over, so there is no pending card left to grow — it goes on the
+     * newest assistant card instead, above the text, exactly where [seed] puts it on the next open.
+     * If that card is gone (page reseeded, thread switched) the store already has it and the next
+     * seed will draw it, so dropping it here is harmless.
+     */
+    private fun attachInboundImage(path: String) {
+        val card = lastAssistantCard ?: return
+        if (card.parent == null) { lastAssistantCard = null; return }
+        val view = assistantImageView(path) ?: return
+        card.addView(view, 0)
+        scrollToBottom()
     }
 
     /** A tight, wrap-content bubble that holds just the animated dots while the agent works. */
@@ -796,6 +834,9 @@ class ConversationActivity : AppCompatActivity() {
         statusLabel.removeCallbacks(thinkTick); statusRow.visibility = View.GONE; currentPhase = ""
         updateSendBtn(interruptible = false)
     }
+
+    /** Newest assistant card, so a late-arriving picture can be hung on the right reply. */
+    private var lastAssistantCard: LinearLayout? = null
 
     private fun scrollToBottom() = scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
 
@@ -938,7 +979,10 @@ class ConversationActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        val f = IntentFilter(PttService.ACTION_STATE).apply { addAction(PttService.ACTION_TOOL) }
+        val f = IntentFilter(PttService.ACTION_STATE).apply {
+            addAction(PttService.ACTION_TOOL); addAction(PttService.ACTION_IMAGE)
+            addAction(PttService.ACTION_LATE_REPLY)
+        }
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(receiver, f, Context.RECEIVER_NOT_EXPORTED)
         else @Suppress("UnspecifiedRegisterReceiverFlag") registerReceiver(receiver, f)
         val wf = IntentFilter(PttService.ACTION_WS_STATE)
