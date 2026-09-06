@@ -53,6 +53,10 @@ class PttService : Service() {
         const val ACTION_RETRY = "com.clawptt.RETRY"          // re-ask the last question (re-attaches the active photo)
         const val ACTION_VISION_IMAGE = "com.clawptt.VISION_IMAGE"       // panel → service: captured photo path
         const val ACTION_VISION_NO_CAMERA = "com.clawptt.VISION_NO_CAMERA" // panel → service: camera unavailable
+        const val ACTION_WS_CONNECT = "com.clawptt.WS_CONNECT"   // Settings: open/retry the paired socket
+        const val ACTION_WS_UNPAIR = "com.clawptt.WS_UNPAIR"     // Settings: forget identity + tokens
+        /** Broadcast when the gateway socket's state changes; extras `wsState`, `wsDetail`. */
+        const val ACTION_WS_STATE = "com.clawptt.WS_STATE"
         private const val CHANNEL = "clawptt"
         private const val CHANNEL_REPLY = "clawptt_replies"
         private const val NOTIF_ID = 42
@@ -100,6 +104,7 @@ class PttService : Service() {
     private lateinit var srStt: SpeechRecognizerStt
     private lateinit var tts: TtsEngine
     private lateinit var gateway: GatewayClient
+    private lateinit var wsOperator: WsClient
     private val worker = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
 
@@ -140,6 +145,28 @@ class PttService : Service() {
             if (cfg.livePreview) prewarm()
         }
         gateway = GatewayClient(cfg)
+        // Operator socket for the Gateway protocol. Constructed eagerly (cheap — it opens nothing)
+        // so Settings can drive pairing, but only ever connects on demand.
+        wsOperator = WsClient(
+            cfg = cfg,
+            role = Config.ROLE_OPERATOR,
+            clientMode = "ui",
+            // The final scope set on day one: a later upgrade would force a fresh pairing approval.
+            scopes = listOf("operator.read", "operator.write", "operator.talk"),
+        ).apply {
+            onStateChange = { st, d ->
+                main.post {
+                    // One-time promotion: once the device is genuinely paired, prefer the socket.
+                    if (st == WsClient.State.READY && !cfg.transportPromoted) {
+                        cfg.transportPromoted = true
+                        cfg.transport = Config.Transport.WS
+                        Log.i("ClawPTT", "transport promoted to WS after first paired hello-ok")
+                    }
+                    sendBroadcast(Intent(ACTION_WS_STATE).setPackage(packageName)
+                        .putExtra("wsState", st.name).putExtra("wsDetail", d))
+                }
+            }
+        }
         tts = TtsEngine(this, cfg).also { it.init() }
         tts.onDone = { main.post { if (state == State.SPEAKING) enterRead() } }
         srStt = SpeechRecognizerStt(this).apply {
@@ -164,6 +191,19 @@ class PttService : Service() {
             ACTION_DETACH -> attached = false
             // A new chat mints a new session key (which has no active image); drop any vision state the old
             // session left behind so the next typed/retried turn can't re-attach its photo.
+            ACTION_WS_CONNECT -> worker.execute {
+                // Blocking handshake; the state broadcast is what the UI actually reacts to.
+                wsOperator.ensureConnected()
+            }
+            ACTION_WS_UNPAIR -> {
+                wsOperator.disconnect()
+                cfg.unpair()
+                DeviceIdentity.forget()
+                cfg.transport = Config.Transport.HTTP
+                cfg.transportPromoted = false        // let a fresh pairing promote again
+                sendBroadcast(Intent(ACTION_WS_STATE).setPackage(packageName)
+                    .putExtra("wsState", WsClient.State.IDLE.name).putExtra("wsDetail", null as String?))
+            }
             ACTION_RESET -> { visionTurn = false; visionLatch = null; visionImagePath = null }
             ACTION_SEND_TEXT -> onTextMessage(intent.getStringExtra("text"))
             ACTION_RETRY -> retryLast()
@@ -706,6 +746,7 @@ class PttService : Service() {
         instance = null
         main.removeCallbacks(dismissRunnable)
         main.removeCallbacks(startTurnRunnable); main.removeCallbacks(clickResolveRunnable)
+        runCatching { wsOperator.disconnect() }
         worker.shutdownNow()   // drop any queued STT/gateway work; the engines are released below
         tts.shutdown()
         runCatching { srStt.destroy() }

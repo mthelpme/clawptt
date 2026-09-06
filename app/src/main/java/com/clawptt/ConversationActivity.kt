@@ -83,7 +83,11 @@ class ConversationActivity : AppCompatActivity() {
     private lateinit var stopBtn: TextView
     private lateinit var input: EditText
     private lateinit var muteIcon: ImageView
-    private lateinit var healthDot: View          // gateway reachability (GET /health), next to the wordmark
+    private lateinit var healthDot: View          // gateway reachability, next to the wordmark
+    // Under the WebSocket transport the dot means socket + pairing state, which is far more useful
+    // than raw HTTP reachability: it is where a pairing request or a revoked token becomes visible.
+    private var wsState: WsClient.State = WsClient.State.IDLE
+    private var wsDetail: String? = null
     private val healthTick = object : Runnable { override fun run() { probeHealth(); healthDot.postDelayed(this, HEALTH_PERIOD_MS) } }
     private lateinit var audio: AudioManager
     private lateinit var volSlider: SeekBar
@@ -115,6 +119,15 @@ class ConversationActivity : AppCompatActivity() {
     // broadcast in the race with the activity pausing as the screen goes dark.
     private val screenOffReceiver = object : BroadcastReceiver() {
         override fun onReceive(c: Context?, i: Intent?) { if (!isFinishing) finish() }
+    }
+
+    private val wsReceiver = object : BroadcastReceiver() {
+        override fun onReceive(c: Context?, i: Intent?) {
+            wsState = runCatching { WsClient.State.valueOf(i?.getStringExtra("wsState") ?: "") }
+                .getOrDefault(WsClient.State.IDLE)
+            wsDetail = i?.getStringExtra("wsDetail")
+            probeHealth()
+        }
     }
 
     private val receiver = object : BroadcastReceiver() {
@@ -167,10 +180,11 @@ class ConversationActivity : AppCompatActivity() {
                 text = "openclaw"; typeface = Ui.figtreeBold(this@ConversationActivity)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f); setTextColor(C(R.color.oc_accent_pale))
             })
-            // Connectivity dot: grey = unknown, accent = gateway healthy, deep = unreachable. Tap = re-probe.
+            // Connectivity dot. HTTP: grey unknown / accent healthy / deep unreachable, tap re-probes.
+            // WebSocket: socket + pairing state, and tapping explains it (pairing command, or the error).
             healthDot = View(this@ConversationActivity).apply {
                 background = Ui.pill(C(R.color.oc_text_tertiary))
-                isClickable = true; setOnClickListener { probeHealth() }
+                isClickable = true; setOnClickListener { onHealthDotTap() }
             }
             addView(healthDot, LinearLayout.LayoutParams(dp(8f), dp(8f)).apply { leftMargin = dp(8f) })
         }
@@ -337,13 +351,42 @@ class ConversationActivity : AppCompatActivity() {
 
     private fun openSettings() = startActivity(Intent(this, MainActivity::class.java))
 
-    /** One GET /health round-trip → recolor [healthDot]. No base URL = nothing to probe (stays grey). */
+    /**
+     * Recolors [healthDot]. On WebSocket the colour is the socket's own state (grey idle, amber
+     * connecting-or-pairing, green paired, red auth failure); on HTTP it is one GET /health
+     * round-trip. No base URL = nothing to probe (stays grey).
+     */
     private fun probeHealth() {
         val url = cfg.baseUrl
         if (url.isBlank()) { healthDot.background = Ui.pill(C(R.color.oc_text_tertiary)); return }
+        if (cfg.transport == Config.Transport.WS) {
+            healthDot.background = Ui.pill(C(when (wsState) {
+                WsClient.State.READY -> R.color.oc_accent
+                WsClient.State.CONNECTING, WsClient.State.PAIRING -> R.color.oc_accent_pale
+                WsClient.State.AUTH_FAILED -> R.color.oc_accent_deep
+                WsClient.State.IDLE -> R.color.oc_text_tertiary
+            }))
+            return
+        }
         GatewayApi.health(url) { ok ->
             if (!isDestroyed) healthDot.background = Ui.pill(C(if (ok) R.color.oc_accent else R.color.oc_accent_deep))
         }
+    }
+
+    /** Tapping the dot re-probes on HTTP; on WebSocket it explains what the colour means. */
+    private fun onHealthDotTap() {
+        if (cfg.transport != Config.Transport.WS) { probeHealth(); return }
+        val msg = when (wsState) {
+            WsClient.State.READY -> "Paired and connected."
+            WsClient.State.CONNECTING -> "Connecting\u2026"
+            WsClient.State.PAIRING ->
+                (wsDetail ?: cfg.pairingRequestId).ifBlank { null }
+                    ?.let { "Approve on the gateway host:\nopenclaw devices approve $it" }
+                    ?: "This device needs approval on the gateway host."
+            WsClient.State.AUTH_FAILED -> "Auth failed: ${wsDetail ?: "unknown"}. Re-pair in Settings."
+            WsClient.State.IDLE -> "Not connected. The socket opens when a turn starts."
+        }
+        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
     }
 
     /** Show the jump-to-latest FAB only when there's content below the fold. */
@@ -848,6 +891,9 @@ class ConversationActivity : AppCompatActivity() {
         val f = IntentFilter(PttService.ACTION_STATE)
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(receiver, f, Context.RECEIVER_NOT_EXPORTED)
         else @Suppress("UnspecifiedRegisterReceiverFlag") registerReceiver(receiver, f)
+        val wf = IntentFilter(PttService.ACTION_WS_STATE)
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(wsReceiver, wf, Context.RECEIVER_NOT_EXPORTED)
+        else @Suppress("UnspecifiedRegisterReceiverFlag") registerReceiver(wsReceiver, wf)
         send(PttService.ACTION_ATTACH)   // suppress the pop-up panel while this page is up
         updateMuteIcon()                 // reflect the setting if it changed elsewhere
         // Catch up on any turns that completed while this page was backgrounded (done via the panel) —
@@ -863,6 +909,7 @@ class ConversationActivity : AppCompatActivity() {
         super.onPause()
         send(PttService.ACTION_DETACH)
         runCatching { unregisterReceiver(receiver) }
+        runCatching { unregisterReceiver(wsReceiver) }
         statusLabel.removeCallbacks(thinkTick)   // stop the self-reposting ticker; a turn ending in MSG while away would leave it running forever
         healthDot.removeCallbacks(healthTick)
     }

@@ -8,6 +8,10 @@ import android.content.res.ColorStateList
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.IntentFilter
 import android.os.Bundle
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -86,7 +90,29 @@ class MainActivity : AppCompatActivity() {
         render()
     }
 
-    override fun onResume() { super.onResume(); render() }
+    /** Pairing progresses asynchronously on the service's socket, so re-render as its state moves. */
+    private val wsReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(c: Context?, i: Intent?) {
+            wsState = i?.getStringExtra("wsState") ?: wsState
+            wsDetail = i?.getStringExtra("wsDetail")
+            render()
+        }
+    }
+    private var wsState: String = WsClient.State.IDLE.name
+    private var wsDetail: String? = null
+
+    override fun onResume() {
+        super.onResume()
+        val f = IntentFilter(PttService.ACTION_WS_STATE)
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(wsReceiver, f, Context.RECEIVER_NOT_EXPORTED)
+        else @Suppress("UnspecifiedRegisterReceiverFlag") registerReceiver(wsReceiver, f)
+        render()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        runCatching { unregisterReceiver(wsReceiver) }
+    }
 
     /** Never blocks: consults the cached root probe only once the onCreate thread has completed it. */
     private fun deviceHasVibrator(): Boolean {
@@ -193,6 +219,8 @@ class MainActivity : AppCompatActivity() {
         content.addView(sliderRow("Max reply length", "Longest spoken reply the gateway may return",
             0f, 1500f, 50f, cfg.maxReplyTokens.toFloat(), { if (it.toInt() == 0) "Unlimited" else "${it.toInt()} tokens" }) { cfg.maxReplyTokens = it.toInt() })
         content.addView(hint("Caps how long a spoken reply can be (max_completion_tokens). Shorter = faster to hear."))
+        content.addView(gap(10))
+        transportRows()
 
         sectionHeader("Speech to text")
         content.addView(sttPicker())
@@ -424,6 +452,98 @@ class MainActivity : AppCompatActivity() {
                 return@load
             }
             pickFromList("Voice · ${m.id}", m.voices, cfg.veniceVoice) { cfg.veniceVoice = it; render() }
+        }
+    }
+
+    /**
+     * Transport + device pairing. The WebSocket path authenticates as a *paired device* rather than
+     * with the shared bearer token, which is what the gateway docs recommend for a native client —
+     * the bearer token grants full operator access to anything holding it, with no per-device
+     * revocation. Pairing needs two approvals on the gateway host, so the status row spells out the
+     * exact command rather than just saying "pending".
+     */
+    private fun transportRows() {
+        content.addView(dropdownRow("Transport", if (cfg.transport == Config.Transport.WS) "WebSocket" else "HTTP") {
+            pickFromList("Transport", listOf("HTTP", "WebSocket"),
+                if (cfg.transport == Config.Transport.WS) "WebSocket" else "HTTP") { picked ->
+                cfg.transport = if (picked == "WebSocket") Config.Transport.WS else Config.Transport.HTTP
+                cfg.transportPromoted = true      // an explicit choice wins over the auto-promotion
+                render()
+            }
+        })
+        content.addView(hint("WebSocket authenticates as a paired device (revocable per device) and " +
+            "unlocks a real server-side Stop plus live tool activity. HTTP uses the shared token."))
+        content.addView(gap(10))
+
+        val paired = cfg.deviceToken(Config.ROLE_OPERATOR) != null
+        val st = runCatching { WsClient.State.valueOf(wsState) }.getOrDefault(WsClient.State.IDLE)
+        val chipText = when {
+            st == WsClient.State.READY -> "Connected"
+            st == WsClient.State.PAIRING -> "Approval needed"
+            st == WsClient.State.AUTH_FAILED -> "Auth failed"
+            st == WsClient.State.CONNECTING -> "Connecting\u2026"
+            paired -> "Paired"
+            else -> "Not paired"
+        }
+        content.addView(statusRow("Device pairing", chipText,
+            ok = st == WsClient.State.READY || (paired && st == WsClient.State.IDLE)) { pairNow() })
+
+        when (st) {
+            WsClient.State.PAIRING -> {
+                val req = wsDetail ?: cfg.pairingRequestId
+                content.addView(hint(if (req.isNullOrBlank())
+                    "The gateway wants this device approved. On the gateway host run: openclaw devices list, then openclaw devices approve <id>."
+                else
+                    "Run this on the gateway host, then it connects on its own:\n\nopenclaw devices approve $req"))
+                if (!req.isNullOrBlank()) {
+                    content.addView(gap(6))
+                    content.addView(btn("Copy approve command", 0, C(R.color.oc_text_secondary), C(R.color.oc_stroke)) {
+                        val cm = getSystemService(ClipboardManager::class.java)
+                        cm?.setPrimaryClip(ClipData.newPlainText("openclaw", "openclaw devices approve $req"))
+                        Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show()
+                    }, LinearLayout.LayoutParams(MATCH_PARENT, dp(44f)))
+                }
+            }
+            WsClient.State.AUTH_FAILED ->
+                content.addView(hint("The gateway refused these credentials: ${wsDetail ?: "unknown"}. " +
+                    "Check the gateway token above, or Unpair and pair again."))
+            WsClient.State.READY ->
+                content.addView(hint("Device ${cfg.deviceId.take(12)}\u2026 is paired and connected."))
+            else ->
+                content.addView(hint(if (paired)
+                    "Device ${cfg.deviceId.take(12)}\u2026 is paired. It connects when a turn starts."
+                else
+                    "Pair this device to use the WebSocket transport. Needs the gateway token above as a one-time bootstrap."))
+        }
+
+        content.addView(gap(10))
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        row.addView(btn(if (paired) "Reconnect" else "Pair now", C(R.color.oc_accent), C(R.color.oc_on_accent)) { pairNow() },
+            LinearLayout.LayoutParams(0, dp(44f), 1f))
+        if (paired) {
+            row.addView(gap(8).apply { layoutParams = LinearLayout.LayoutParams(dp(8f), dp(1f)) })
+            row.addView(btn("Unpair", 0, C(R.color.oc_text_secondary), C(R.color.oc_stroke)) { confirmUnpair() },
+                LinearLayout.LayoutParams(0, dp(44f), 1f))
+        }
+        content.addView(row, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+    }
+
+    private fun pairNow() {
+        if (!cfg.isConfigured) {
+            Toast.makeText(this, "Set the gateway host and token first", Toast.LENGTH_SHORT).show(); return
+        }
+        wsState = WsClient.State.CONNECTING.name; wsDetail = null; render()
+        startService(Intent(this, PttService::class.java).setAction(PttService.ACTION_WS_CONNECT))
+    }
+
+    private fun confirmUnpair() {
+        Dialogs.confirm(this, "Unpair this device?",
+            "Forgets this device's key and its gateway tokens, and switches back to HTTP. " +
+            "The gateway keeps its record until you run: openclaw devices revoke.", "Unpair") {
+            startService(Intent(this, PttService::class.java).setAction(PttService.ACTION_WS_UNPAIR))
+            wsState = WsClient.State.IDLE.name; wsDetail = null
+            Toast.makeText(this, "Unpaired", Toast.LENGTH_SHORT).show()
+            render()
         }
     }
 

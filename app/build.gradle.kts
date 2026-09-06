@@ -38,6 +38,10 @@ dependencies {
     implementation("com.google.android.material:material:1.12.0")
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    // Ed25519 for the gateway device-identity proof. Used via BouncyCastle's *lightweight* API, not
+    // JCA: R8 breaks JCA provider registration, so Signature.getInstance("Ed25519") would fail only
+    // in a signed release build. (The official OpenClaw client does the same, for the same reason.)
+    implementation("org.bouncycastle:bcprov-jdk18on:1.78.1")
     // On-device STT
     implementation("com.alphacephei:vosk-android:0.3.47")
     implementation("net.java.dev.jna:jna:5.13.0@aar")   // runtime dep of vosk-android

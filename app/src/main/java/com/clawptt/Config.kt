@@ -195,6 +195,86 @@ class Config(context: Context) {
         get() = prefs.getInt("maxReplyTokens", 0)
         set(v) = prefs.edit().putInt("maxReplyTokens", v).apply()
 
+    // ---- Gateway WebSocket transport + device pairing (docs.openclaw.ai/gateway/protocol) ----
+
+    enum class Transport { HTTP, WS }
+
+    /**
+     * Which transport carries a chat turn. Ships as [Transport.HTTP] and is promoted to
+     * [Transport.WS] exactly once, when the first paired `hello-ok` lands (see [transportPromoted]).
+     * After that it is the user's to change; a WS failure never silently falls back.
+     */
+    var transport: Transport
+        get() = runCatching { Transport.valueOf(prefs.getString("transport", "HTTP")!!) }
+            .getOrDefault(Transport.HTTP)
+        set(v) = prefs.edit().putString("transport", v.name).apply()
+
+    /** True once the one-time HTTP→WS promotion has fired, so it can never re-fire and override a
+     *  later manual choice. */
+    var transportPromoted: Boolean
+        get() = prefs.getBoolean("transportPromoted", false)
+        set(v) = prefs.edit().putBoolean("transportPromoted", v).apply()
+
+    /** Expose the node socket, letting the agent read device state and (Stage D) drive the screen. */
+    var nodeEnabled: Boolean
+        get() = prefs.getBoolean("nodeEnabled", false)
+        set(v) = prefs.edit().putBoolean("nodeEnabled", v).apply()
+
+    // ---- Device identity (Ed25519). Private key lives in these encrypted prefs; see DeviceIdentity. ----
+
+    var devicePrivateKey: String            // PKCS#8, standard base64
+        get() = prefs.getString("devicePrivateKey", "") ?: ""
+        set(v) = prefs.edit().putString("devicePrivateKey", v).apply()
+
+    var devicePublicKey: String             // raw 32 bytes, standard base64
+        get() = prefs.getString("devicePublicKey", "") ?: ""
+        set(v) = prefs.edit().putString("devicePublicKey", v).apply()
+
+    var deviceId: String                    // lowercase hex SHA-256 of the raw public key
+        get() = prefs.getString("deviceId", "") ?: ""
+        set(v) = prefs.edit().putString("deviceId", v).apply()
+
+    /**
+     * Device tokens are issued per **gateway + device + role** — the operator and node sockets each
+     * get their own, and changing hosts must not reuse the wrong one. Keyed the same way the official
+     * client keys them so the semantics match.
+     */
+    fun deviceToken(role: String): String? =
+        prefs.getString(tokenKey(role), null)?.ifBlank { null }
+
+    fun setDeviceToken(role: String, token: String?) =
+        prefs.edit().apply {
+            if (token.isNullOrBlank()) remove(tokenKey(role)) else putString(tokenKey(role), token)
+        }.apply()
+
+    /** Scopes the gateway actually approved for a stored token; re-sent verbatim on reconnect. */
+    fun deviceScopes(role: String): List<String> =
+        prefs.getString("${tokenKey(role)}.scopes", "")?.split(',')?.filter { it.isNotBlank() }
+            ?: emptyList()
+
+    fun setDeviceScopes(role: String, scopes: List<String>) =
+        prefs.edit().putString("${tokenKey(role)}.scopes", scopes.joinToString(",")).apply()
+
+    /** Host identity for the token key: a changed host must not reuse another host's token. */
+    private fun tokenKey(role: String) =
+        "deviceToken.${baseUrl.substringAfter("://").takeWhile { it != '/' }}.$role"
+
+    /** Last pairing request id the gateway asked us to have approved, shown in Settings. */
+    var pairingRequestId: String
+        get() = prefs.getString("pairingRequestId", "") ?: ""
+        set(v) = prefs.edit().putString("pairingRequestId", v).apply()
+
+    /** Clears everything pairing-related so the next connect starts a fresh identity + approval. */
+    fun unpair() {
+        prefs.edit().apply {
+            remove("devicePrivateKey"); remove("devicePublicKey"); remove("deviceId")
+            remove("pairingRequestId")
+            for (r in listOf(ROLE_OPERATOR, ROLE_NODE)) {
+                remove(tokenKey(r)); remove("${tokenKey(r)}.scopes")
+            }
+        }.apply()
+    }
+
     val isConfigured: Boolean get() = baseUrl.isNotEmpty() && token.isNotEmpty()
 
     /**
@@ -225,6 +305,10 @@ class Config(context: Context) {
     companion object {
         private const val TAG = "ClawPTT"
         private const val PREFS_NAME = "clawptt_secure_prefs"
+
+        /** Gateway connect roles. `operator` carries chat; `node` exposes this device to the agent. */
+        const val ROLE_OPERATOR = "operator"
+        const val ROLE_NODE = "node"
 
         /** The process-wide prefs instance; null until the first `Config(ctx)` opens it. */
         @Volatile private var sharedPrefs: SharedPreferences? = null
