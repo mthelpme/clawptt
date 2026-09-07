@@ -1,0 +1,28 @@
+{
+  "id": "clawptt-prompt",
+  "name": "ClawPTT prompt",
+  "description": "Applies a device-specific system prompt to ClawPTT (Rabbit R1) sessions, leaving every other surface on the same agent untouched.",
+  "version": "1.0.0",
+  "activation": {
+    "onStartup": true
+  },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "match": {
+        "type": "string",
+        "description": "Substring that identifies a ClawPTT session key. Default \":clawptt:\"."
+      },
+      "prompt": {
+        "type": "string",
+        "description": "Prompt applied to every matching session. The wildcard, equivalent to channels.<id>.groups[\"*\"].systemPrompt."
+      },
+      "byConversation": {
+        "type": "object",
+        "description": "Per-thread overrides keyed by the session key's last segment. An empty string opts that thread out entirely.",
+        "additionalProperties": { "type": "string" }
+      }
+    }
+  }
+}

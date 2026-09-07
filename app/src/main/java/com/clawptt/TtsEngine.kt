@@ -141,10 +141,24 @@ class TtsEngine(private val ctx: Context, private val cfg: Config) {
      * Buffers text until it is worth a request, then synthesizes it off-thread while playback of the
      * previous chunk continues. Two synthesis threads so chunk N+1 is being made while chunk N plays.
      */
-    private fun enqueueNetChunk(text: String, last: Boolean) {
+    /**
+     * Speaks what is buffered now instead of waiting for [MIN_CHUNK_CHARS] to accumulate.
+     *
+     * Called when the agent pauses to run a tool. A short opening line ("On it — let me look") is
+     * well under the chunk threshold, so without this it would sit in the buffer until the whole
+     * turn ended — which is exactly the wait it exists to fill.
+     */
+    fun flushPending() {
+        if (!supportsChunking()) return
+        if (cfg.ttsMode != Config.TtsMode.VENICE && cfg.ttsMode != Config.TtsMode.ELEVENLABS) return
+        synchronized(pendingChunk) { if (pendingChunk.isBlank()) return }
+        enqueueNetChunk("", last = false, force = true)
+    }
+
+    private fun enqueueNetChunk(text: String, last: Boolean, force: Boolean = false) {
         synchronized(pendingChunk) {
             pendingChunk.append(text)
-            val ready = pendingChunk.length >= MIN_CHUNK_CHARS || last
+            val ready = pendingChunk.length >= MIN_CHUNK_CHARS || last || force
             if (!ready) return
             val body = pendingChunk.toString().trim()
             pendingChunk.setLength(0)

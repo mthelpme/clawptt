@@ -150,6 +150,28 @@ class Config(context: Context) {
 
     // Post a notification with the reply when a turn finishes while you're not watching (async use:
     // speak a task, pocket the R1, get pinged when the agent is done). Tap it to open the chat page.
+    /**
+     * Which gateway agent this device talks to; blank = whatever the gateway reports as its main.
+     *
+     * This is how the R1 gets its own persona. `chat.send` has no system-prompt field — the closed
+     * schema simply has nowhere to put one, because on this protocol the prompt belongs to the
+     * agent, gateway-side. So [systemPrompt] cannot reach the socket at all, and the way to give
+     * this device short, spoken-friendly replies is a dedicated agent whose own prompt says so.
+     * Setting it also separates the R1's sessions from the control panel's: `agent:<this>:clawptt:…`.
+     */
+    var agentId: String
+        get() = prefs.getString("agentId", "")!!
+        set(v) = prefs.edit().putString("agentId", v.trim()).apply()
+
+    /**
+     * Drop an agent's between-tool narration, keeping its opening acknowledgement and its answer.
+     * Heuristic (tool calls are the only boundary the gateway exposes), so it is switchable: an
+     * agent that deliberately writes its answer in pieces around tool calls wants this off.
+     */
+    var hideCommentary: Boolean
+        get() = prefs.getBoolean("hideCommentary", true)
+        set(v) = prefs.edit().putBoolean("hideCommentary", v).apply()
+
     var notifyReplies: Boolean
         get() = prefs.getBoolean("notifyReplies", true)
         set(v) = prefs.edit().putBoolean("notifyReplies", v).apply()

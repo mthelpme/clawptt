@@ -29,7 +29,14 @@ class WsTransport(
     /** State for the one turn currently in flight. */
     private class Run(val runId: String, val sessionKey: String) {
         val done = CountDownLatch(1)
-        @Volatile var text = ""                  // last cumulative snapshot from the gateway
+        @Volatile var raw = ""                   // last cumulative snapshot from the gateway
+        @Volatile var text = ""                  // what the caller sees: commentary removed
+        /** Offset in [raw] where the segment after the most recent tool call begins. */
+        @Volatile var segStart = 0
+        /** True once a tool has run: from then on a segment is only shown if nothing follows it. */
+        @Volatile var suppressing = false
+        /** Segment starts, in order, so a blank final segment can fall back to the last real one. */
+        val bounds = mutableListOf(0)
         @Volatile var terminal: String? = null   // "final" | "aborted" | "error"
         @Volatile var errorMessage: String? = null
         @Volatile var errorKind: String? = null
@@ -106,7 +113,9 @@ class WsTransport(
                         "ok" -> return res.payload?.optString("text").orEmpty()
                         "error" -> throw RuntimeException(
                             res.payload?.optString("summary")?.ifBlank { null } ?: "run failed")
-                        "timeout" -> return r.text     // aborted earlier; nothing more to say
+                        // Aborted earlier; nothing more to say. Flush anyway so a turn that
+                        // withheld text before settling can't strand it (no-op if nothing is held).
+                        "timeout" -> { flushAnswer(r); return r.text }
                     }
                 }
                 is WsClient.Result.Rejected -> throw RuntimeException("${res.code}: ${res.message}")
@@ -120,6 +129,7 @@ class WsTransport(
             // is far longer, and a lost run must never pin the worker thread forever.
             if (!r.done.await(TURN_CAP_MS, TimeUnit.MILLISECONDS)) {
                 Log.w(TAG, "no terminal chat event in ${TURN_CAP_MS}ms for run ${runId.take(8)}")
+                flushAnswer(r)          // no terminal event ever came; don't strand withheld text
                 return r.text
             }
             when (r.terminal) {
@@ -170,10 +180,13 @@ class WsTransport(
             // say) answers long after the turn that asked for it, in a run of its own — so a
             // terminal `chat` event on *this device's* session is a real, late reply.
             if (name == "chat") outOfBand(sk, rid, payload)
-            // Loud on purpose: a silent drop is exactly the failure mode where activity
-            // "just doesn't appear". `st` is the discriminator when reading a trace.
-            Log.i(TAG, "ev $name unmatched: st=${payload.optString("state")} sk='$sk' " +
-                "run=${rid.take(8)} (active sk='${r?.sessionKey}' run=${r?.runId?.take(8)})")
+            // Loud on purpose for the two run-scoped streams: a silent drop is exactly the failure
+            // mode where activity "just doesn't appear". Everything else (health, presence) is
+            // connection-wide, never carries a runId, and would drown the useful lines.
+            if (name == "chat" || name == "agent") {
+                Log.i(TAG, "ev $name unmatched: st=${payload.optString("state")} sk='$sk' " +
+                    "run=${rid.take(8)} (active sk='${r?.sessionKey}' run=${r?.runId?.take(8)})")
+            }
             return
         }
         if (name == "agent") {
@@ -198,13 +211,16 @@ class WsTransport(
             }
             "final" -> {
                 assistantText(payload)?.let { emit(r, it) }
+                flushAnswer(r)
                 r.terminal = "final"; r.done.countDown()
                 // Deliberately after the latch: media must never delay the spoken reply.
                 r.onImage?.let { cb -> sweepInboundMedia(r.sessionKey, cb) }
             }
             "aborted" -> {
-                // Not an error: partial text produced before the abort arrives here.
+                // Not an error: partial text produced before the abort arrives here. Whatever was
+                // withheld is released too — a stopped turn should still show what it got.
                 assistantText(payload)?.let { emit(r, it) }
+                flushAnswer(r)
                 r.terminal = "aborted"; r.done.countDown()
             }
             "error" -> {
@@ -224,13 +240,74 @@ class WsTransport(
      * momentarily stale live line rather than a wrong stored reply.
      */
     private fun emit(r: Run, full: String) {
-        val prev = r.text
+        val prev = r.raw
         if (full == prev) return
-        r.text = full
-        if (full.startsWith(prev)) {
-            val tail = full.substring(prev.length)
-            if (tail.isNotEmpty()) runCatching { r.onDelta?.invoke(tail) }
+        r.raw = full
+        if (!full.startsWith(prev)) return       // rare `replace` rewrite; the final snapshot wins
+        if (r.suppressing) return                // may turn out to be commentary — see [closeSegment]
+        val tail = full.substring(prev.length)
+        if (tail.isEmpty()) return
+        r.text += tail
+        runCatching { r.onDelta?.invoke(tail) }
+    }
+
+    /**
+     * Ends the current text segment because a tool call just started.
+     *
+     * The gateway gives this client nothing to tell an agent's between-tool narration from its
+     * actual answer: the chat event carries no `phase`, no `itemId`, and no `textSignature` — just
+     * one cumulative string (verified on the wire). Tool calls are the only boundary available, and
+     * they line up exactly: what precedes the first one is the "on it, let me look" acknowledgement,
+     * what sits between tool calls is narration, and what follows the last one is the answer.
+     *
+     * So the opening segment streams live — it is the early spoken reply while tools run — and every
+     * later segment is withheld until the run ends. A segment that a further tool call follows was
+     * narration and is dropped, having never been shown or spoken, so nothing must be un-said.
+     */
+    private fun closeSegment(r: Run) {
+        if (r.raw.length <= r.segStart && r.suppressing) return   // parallel tools in one burst
+        r.segStart = r.raw.length
+        r.bounds.add(r.segStart)
+        r.suppressing = true
+    }
+
+    /**
+     * Releases the answer — the segment after the last tool call — on a terminal event.
+     *
+     * If that segment is empty the agent finished talking before a closing tool call, so the last
+     * segment with real text is the answer instead. Nothing is dropped silently: with no tool calls
+     * at all there is one segment and this never runs.
+     */
+    private fun flushAnswer(r: Run) {
+        if (!r.suppressing) return
+        val answer = segment(r, r.segStart).ifBlank { lastWithheldSegment(r) }
+        if (answer.isBlank()) return
+        val add = if (r.text.isBlank()) answer.trimStart() else answer
+        r.text += add
+        r.suppressing = false                    // a late `final` after this must not re-suppress
+        runCatching { r.onDelta?.invoke(add) }
+        Log.i(TAG, "reply: ${r.text.length} chars kept of ${r.raw.length} " +
+            "(${r.bounds.size} segment(s), ${r.raw.length - r.text.length} dropped as commentary)")
+    }
+
+    private fun segment(r: Run, from: Int): String =
+        if (from >= r.raw.length) "" else r.raw.substring(from)
+
+    /**
+     * The most recent withheld segment that actually holds text.
+     *
+     * Segment 0 is excluded on purpose: it streamed live and is already in [Run.text], so falling
+     * back to it would say the acknowledgement twice.
+     */
+    private fun lastWithheldSegment(r: Run): String {
+        for (i in r.bounds.size - 1 downTo 1) {
+            val from = r.bounds[i].coerceAtMost(r.raw.length)
+            val to = r.bounds.getOrElse(i + 1) { r.raw.length }.coerceAtMost(r.raw.length)
+            if (from >= to) continue
+            val seg = r.raw.substring(from, to)
+            if (seg.isNotBlank()) return seg
         }
+        return ""
     }
 
     /** `payload.message.content[].text` for the assistant snapshot. */
@@ -269,6 +346,9 @@ class WsTransport(
         }
         if (payload.optBoolean("isHeartbeat", false)) return
         val data = payload.optJSONObject("data") ?: return
+
+        // Before any label/coalescing early-return below: every tool start must close a segment.
+        if (cfg.hideCommentary && stream == "tool" && data.optString("phase") == "start") closeSegment(r)
 
         val label = when (stream) {
             "tool" -> when (data.optString("phase")) {
@@ -479,6 +559,7 @@ class WsTransport(
      * operator's own main row. Fall back to the configured agent target only if hello-ok said nothing.
      */
     private fun agentId(): String {
+        cfg.agentId.takeIf { it.isNotBlank() }?.let { return it }   // explicit choice wins
         ws.agentId?.takeIf { it.isNotBlank() }?.let { return it }
         val m = cfg.model.trim()
         val id = if (m.startsWith("openclaw/")) m.removePrefix("openclaw/") else m

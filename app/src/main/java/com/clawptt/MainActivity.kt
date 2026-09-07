@@ -211,10 +211,27 @@ class MainActivity : AppCompatActivity() {
             edit("Underlying model (x-openclaw-model)", cfg.underlyingModel, false) { cfg.underlyingModel = it.trim(); render() }
         })
         content.addView(gap(10))
-        content.addView(valueRow("System prompt", cfg.systemPrompt.let { if (it.length > 72) it.take(72).trimEnd() + "…" else it }) {
-            edit("System prompt", cfg.systemPrompt, false, multiline = true) { cfg.systemPrompt = it.trim(); render() }
+        // Labelled "Session agent" because the row above is already "Agent" (the model picker).
+        // This one only chooses the agent segment of the session key and chat.send's agentId.
+        content.addView(valueRow("Session agent", cfg.agentId.ifBlank { "gateway default" }) {
+            edit("Session agent id", cfg.agentId, false) { cfg.agentId = it.trim(); render() }
         })
-        content.addView(hint("How the agent should answer. Default is tuned for short, spoken replies on the R1. Clear the box to restore the default."))
+        content.addView(hint("Which gateway agent this device talks to, and which agent its sessions are filed under. Blank uses the gateway's default."))
+        content.addView(gap(10))
+        // The system prompt is shown only on HTTP, the one transport that can carry it: chat.send's
+        // schema has no field for a prompt, so on the socket this box would be a control that does
+        // nothing. There the prompt lives gateway-side, in the clawptt-prompt plugin.
+        if (cfg.transport == Config.Transport.WS) {
+            content.addView(caption(
+                "Reply style is set on the gateway by the clawptt-prompt plugin, which matches this " +
+                "device's \":clawptt:\" session key. The socket protocol has no per-turn prompt field.",
+                C(R.color.oc_text_quaternary)))
+        } else {
+            content.addView(valueRow("System prompt", cfg.systemPrompt.let { if (it.length > 72) it.take(72).trimEnd() + "…" else it }) {
+                edit("System prompt", cfg.systemPrompt, false, multiline = true) { cfg.systemPrompt = it.trim(); render() }
+            })
+            content.addView(hint("Sent with every HTTP turn. Default is tuned for short, spoken replies on the R1. Clear the box to restore the default."))
+        }
         content.addView(gap(10))
         content.addView(sliderRow("Max reply length", "Longest spoken reply the gateway may return",
             0f, 1500f, 50f, cfg.maxReplyTokens.toFloat(), { if (it.toInt() == 0) "Unlimited" else "${it.toInt()} tokens" }) { cfg.maxReplyTokens = it.toInt() })
@@ -255,6 +272,7 @@ class MainActivity : AppCompatActivity() {
         }
         content.addView(toggleRow("Speak replies aloud", "Off shows text only", cfg.speakAloud) { cfg.speakAloud = it })
         content.addView(gap(10))
+        content.addView(toggleRow("Hide agent commentary", "Keep the opening reply and the answer; drop the \"let me check…\" narration between tool calls", cfg.hideCommentary) { cfg.hideCommentary = it })
         content.addView(toggleRow("Reply notifications", "Ping when the agent finishes if you've navigated away", cfg.notifyReplies) { cfg.notifyReplies = it })
         content.addView(gap(10))
         content.addView(toggleRow("Pre-generate audio", "Text-only: ready the play button in the background", cfg.preGenAudio) { cfg.preGenAudio = it })

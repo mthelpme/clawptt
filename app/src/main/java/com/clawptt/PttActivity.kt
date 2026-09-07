@@ -122,6 +122,7 @@ class PttActivity : Activity() {
     private var thinkStart = 0L
     private var renderedPhase = ""
     private var thinkSub: TextView? = null      // the line under the dots on the Thinking screen
+    private var toolLine: TextView? = null      // the same activity, on the answer screen
     private var currentTool: String? = null     // set only if the gateway ever streams a tool name
     private val thinkTick = object : Runnable {  // elapsed counter + staged progress while the agent works
         override fun run() {
@@ -136,6 +137,21 @@ class PttActivity : Activity() {
     // transport, which streams no tool activity at all (agent tools run server-side and emit nothing
     // on that ingress), leaving elapsed time as the only honest signal. Over the WebSocket the
     // gateway does send tool events, so this ladder is just the gap before the first one arrives.
+    /**
+     * Live tool activity on the answer screen.
+     *
+     * The Thinking screen shows this through [thinkSub], but that screen is gone by the time most
+     * tools run: the phase flips to "speaking" on the reply's first token, and with commentary
+     * hidden that is the opening "on it, let me look" — so the entire search happens here. Without
+     * this line the device looks idle for the whole of it.
+     */
+    private fun updateToolLine() {
+        val v = toolLine ?: return
+        val tool = currentTool
+        v.text = tool?.let { "🔧  $it" }.orEmpty()
+        v.visibility = if (tool == null) View.GONE else View.VISIBLE
+    }
+
     private fun updateThinkSub(sec: Long) {
         val sub = thinkSub ?: return
         val tool = currentTool
@@ -158,6 +174,7 @@ class PttActivity : Activity() {
             if (i?.action == PttService.ACTION_TOOL) {
                 currentTool = i.getStringExtra("tool")?.trim()?.ifBlank { null }
                 updateThinkSub((SystemClock.elapsedRealtime() - thinkStart) / 1000)
+                updateToolLine()
                 return
             }
             // Vision: the service asks us to snap the still on button-release, without re-rendering
@@ -266,6 +283,10 @@ class PttActivity : Activity() {
             if (!visionCapturing) closeVisionCamera()   // leaving vision → release the camera (unless a shot is mid-flight)
             visionPreview = null   // the TextureView goes with removeAllViews() below — this is the ONLY place the ref is dropped
         }
+        // These point into `center`, which is about to be emptied. Dropping them here stops tool
+        // updates writing into a detached view — the reason activity vanished once the reply began.
+        thinkSub = null; toolLine = null
+        if (phase != "THINKING" && phase != "SPEAKING") currentTool = null   // turn over: no stale tool
         center.removeAllViews(); actions.removeAllViews(); detach(mascot); detach(glow)
         if (phase != "SPEAKING" && phase != "READ") { volShown = false; detach(volWrap); ui.removeCallbacks(hideVol); answerRowRef = null; answerScroll = null }   // answer-only
         when (phase) {
@@ -368,6 +389,15 @@ class PttActivity : Activity() {
             finish()
         }, LinearLayout.LayoutParams(dp(44f), dp(36f)))
         doc.addView(header)
+        if (speaking) {
+            // Only while the turn is live; a finished response has no tools running.
+            toolLine = bodyText("", C(R.color.oc_accent_light), 10.5f, 340, 1).apply {
+                gravity = Gravity.START
+                setPadding(0, dp(8f), 0, 0)
+            }
+            doc.addView(toolLine)
+            updateToolLine()
+        }
         visionChip()?.let { doc.addView(spacer(8)); doc.addView(it) }   // active photo → shown; ✕ clears
 
         if (recap.isNotBlank()) {

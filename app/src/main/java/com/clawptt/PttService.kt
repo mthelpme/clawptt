@@ -97,6 +97,8 @@ class PttService : Service() {
      * handle that, because cancelling made the SSE read throw and the catch classified it as cancelled.
      */
     @Volatile private var interrupted = false
+    /** True while a turn's reply is still streaming — see the [tts] onDone guard. */
+    @Volatile private var turnStreaming = false
     // Last live UI state, replayed to a page that attaches mid-turn (it misses the first broadcast).
     @Volatile private var lastPhase = ""
     @Volatile private var lastStatus = ""
@@ -217,7 +219,12 @@ class PttService : Service() {
             }
         }
         tts = TtsEngine(this, cfg).also { it.init() }
-        tts.onDone = { main.post { if (state == State.SPEAKING) enterRead() } }
+        // `turnStreaming` matters because the opening line is now spoken while the agent is still
+        // working: once that chunk finishes, the playback thread idles and — after IDLE_EXIT_MS —
+        // reports "done". Honouring that mid-turn would end the turn's UI while the answer is still
+        // being written. The real end-of-turn onDone always follows the final chunk, after the
+        // stream has returned.
+        tts.onDone = { main.post { if (!turnStreaming && state == State.SPEAKING) enterRead() } }
         srStt = SpeechRecognizerStt(this).apply {
             onResult = { t -> main.post { handleTranscript(t, pendingGen) } }
             onPartial = { p -> main.post { if (state == State.LISTENING && !visionTurn) ui(State.LISTENING, "LISTENING", "🎙️  Listening…", "“$p”") } }
@@ -506,6 +513,7 @@ class PttService : Service() {
                 // system engine queues utterances itself, and buffered network providers are now
                 // synthesized sentence-by-sentence so audio starts while the agent is still writing.
                 val chunkTts = cfg.speakAloud && tts.supportsChunking()
+                turnStreaming = true
                 var announced = false
                 var lastDisplay = 0L
                 // Streaming-safety for chunked TTS: a delta may carry a partial `[[tts:…` tag or a MEDIA: line,
@@ -519,6 +527,18 @@ class PttService : Service() {
                 var chunkedLen = 0
 
                 val full = transport.chatStream(t, imgB64, onStatus = { tool ->
+                    // A tool call means the agent has stopped talking, so speak what's buffered
+                    // rather than holding it for a chunk boundary that may be a minute away. This
+                    // is what makes the opening "on it, let me look" audible during a long turn.
+                    // Same thread as the delta callback (the socket reader), so the buffer is safe.
+                    if (chunkTts && chunkSafe && gen == turnId) {
+                        for (s in drainSentences(sentenceBuf)) tts.enqueue(stripMarkdown(s), false)
+                        if (sentenceBuf.isNotEmpty()) {
+                            tts.enqueue(stripMarkdown(sentenceBuf.toString()), false)
+                            sentenceBuf.setLength(0)
+                        }
+                        tts.flushPending()
+                    }
                     // Broadcast tool activity on its own channel. It must NOT be gated on THINKING:
                     // agents routinely write a sentence, then call a tool, then keep writing, and by
                     // then the state is SPEAKING. A blank name clears the line.
@@ -555,6 +575,7 @@ class PttService : Service() {
                     }
                 }
 
+                turnStreaming = false
                 if (gen != turnId) return@execute             // canceled just as the stream finished
                 // Split once: display (shown/persisted) vs spoken (TTS). See ReplyText.
                 val parts = ReplyText.split(full)
@@ -584,6 +605,7 @@ class PttService : Service() {
                     else -> tts.speak(spoken)                                             // Eleven / Venice / Kokoro / not-ready
                 }
             } catch (e: Exception) {
+                turnStreaming = false
                 val canceled = gen != turnId ||
                     (e is java.io.IOException && e.message?.contains("canceled", true) == true)
                 if (!canceled) Log.w("ClawPTT", "turn failed: ${e.javaClass.simpleName}: ${e.message}")
