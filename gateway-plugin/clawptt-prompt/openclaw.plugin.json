@@ -2,7 +2,7 @@
   "id": "clawptt-prompt",
   "name": "ClawPTT prompt",
   "description": "Applies a device-specific system prompt to ClawPTT (Rabbit R1) sessions, leaving every other surface on the same agent untouched.",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "activation": {
     "onStartup": true
   },
