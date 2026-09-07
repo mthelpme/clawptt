@@ -45,6 +45,15 @@ class SttEngine(private val ctx: Context, private val cfg: Config) {
     private val voskQueue = java.util.concurrent.LinkedBlockingQueue<ByteArray>()   // capture → Vosk hand-off
     private val pcm = ByteArrayOutputStream()
 
+    // Live AAC: encoding runs beside capture instead of after it, so the only work left on release
+    // is flushing the tail. Its own thread, fed by a queue, for the same reason Vosk has one — the
+    // mic reader must never block, or samples are dropped and the clip is corrupted.
+    private val aacQueue = java.util.concurrent.LinkedBlockingQueue<ByteArray>()
+    private var aacThread: Thread? = null
+    @Volatile private var liveM4a: File? = null
+    /** Set on release, read when the clip is ready: the dead air live encoding exists to remove. */
+    @Volatile private var releasedAtMs = 0L
+
     private val modelLock = Any()
     @Volatile private var voskModel: Model? = null   // cached across turns (heavy to load); prewarm sets it off-thread
     private var recognizer: Recognizer? = null
@@ -122,14 +131,23 @@ class SttEngine(private val ctx: Context, private val cfg: Config) {
                 }
             }.also { it.start() }
         }
+        // Only the modes that upload a clip need one; Vosk and the system recognizer never do.
+        val needsClip = cfg.sttMode != Config.SttMode.VOSK &&
+            cfg.sttMode != Config.SttMode.SPEECH_RECOGNIZER
+        liveM4a = null
+        aacQueue.clear()
+        if (needsClip) startLiveAac(SAMPLE_RATE)
+
         recordThread = Thread {
             val buf = ByteArray(maxOf(minBuf, SAMPLE_RATE / 5))   // ~100ms reads
             val feedVosk = recognizer != null
+            val feedAac = aacThread != null
             while (recording) {
                 val n = rec.read(buf, 0, buf.size)
                 if (n > 0) {
                     pcm.write(buf, 0, n)                          // capture is the ONLY work here — stays real-time
                     if (feedVosk) voskQueue.offer(buf.copyOf(n))  // hand off to the Vosk thread (copy: buf is reused)
+                    if (feedAac) aacQueue.offer(buf.copyOf(n))    // …and to the encoder thread
                 }
             }
             runCatching { rec.stop() }; rec.release()
@@ -142,13 +160,18 @@ class SttEngine(private val ctx: Context, private val cfg: Config) {
         recordThread?.join(2000); recordThread = null
         voskQueue.clear(); voskThread?.join(2000); voskThread = null   // stop the preview before closing r
         runCatching { recognizer?.close() }; recognizer = null   // keep the cached model
+        aacQueue.clear(); aacThread?.join(2000); aacThread = null
+        liveM4a?.let { runCatching { it.delete() } }; liveM4a = null
         lastPartial = ""; pcm.reset()
     }
 
     /** Blocking; call off the main thread. */
     fun stopAndTranscribe(): String {
+        releasedAtMs = android.os.SystemClock.elapsedRealtime()
         recording = false
         recordThread?.join(4000); recordThread = null   // capture done — pcm now holds the full clip
+        // Nearly instant: everything but the last ~100ms was encoded while you were still talking.
+        aacThread?.join(4000); aacThread = null
         val isVosk = cfg.sttMode == Config.SttMode.VOSK
         if (!isVosk) voskQueue.clear()                   // cloud preview: abandon the backlog, exit fast
         voskThread?.join(4000); voskThread = null        // Vosk mode: drains the queue → complete finalResult
@@ -185,6 +208,110 @@ class SttEngine(private val ctx: Context, private val cfg: Config) {
      *
      * Returns null if anything goes wrong; the caller falls back to WAV rather than losing the turn.
      */
+    /**
+     * Encodes the clip to AAC/M4A *while the button is still held*, on its own thread.
+     *
+     * The batch [pcmToM4a] runs entirely after release, so its cost lands squarely in the dead air
+     * between letting go and the gateway seeing the question. Here every chunk is encoded as it is
+     * captured, and release only has to flush the last ~100ms and close the container.
+     *
+     * Sets [liveM4a] on success and leaves it null on any failure, so the caller silently falls back
+     * to the batch encoder and then to WAV. Losing the compression is a latency regression; losing
+     * the turn is not acceptable.
+     */
+    private fun startLiveAac(sr: Int) {
+        aacThread = Thread {
+            val out = File(ctx.cacheDir, "stt_live.m4a")
+            var codec: MediaCodec? = null
+            var muxer: MediaMuxer? = null
+            var muxing = false
+            var track = -1
+            var pcmBytes = 0L          // drives presentation time; a flat pts reads as a zero-length clip
+            try {
+                val fmt = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sr, 1).apply {
+                    setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+                    setInteger(MediaFormat.KEY_BIT_RATE, AAC_BITRATE)
+                    setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 32 * 1024)
+                }
+                val c = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC).apply {
+                    configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE); start()
+                }
+                codec = c
+                val m = MediaMuxer(out.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                muxer = m
+                val info = MediaCodec.BufferInfo()
+
+                /** Moves whatever the codec has ready into the muxer. Never blocks for long. */
+                fun drain(timeoutUs: Long): Boolean {
+                    while (true) {
+                        val outIdx = c.dequeueOutputBuffer(info, timeoutUs)
+                        if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                            track = m.addTrack(c.outputFormat); m.start(); muxing = true; continue
+                        }
+                        if (outIdx < 0) return false
+                        val enc = c.getOutputBuffer(outIdx)!!
+                        // Codec-config bytes describe the track; they are not sample data.
+                        if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0 && info.size > 0 && muxing) {
+                            enc.position(info.offset); enc.limit(info.offset + info.size)
+                            m.writeSampleData(track, enc, info)
+                        }
+                        val eos = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
+                        c.releaseOutputBuffer(outIdx, false)
+                        if (eos) return true
+                    }
+                }
+
+                /** Feeds one PCM chunk, splitting it across input buffers as the codec allows. */
+                fun feed(chunk: ByteArray) {
+                    var off = 0
+                    while (off < chunk.size) {
+                        val inIdx = c.dequeueInputBuffer(10_000)
+                        if (inIdx < 0) { drain(0); continue }
+                        val buf = c.getInputBuffer(inIdx)!!.apply { clear() }
+                        val n = minOf(buf.capacity(), chunk.size - off)
+                        buf.put(chunk, off, n)
+                        c.queueInputBuffer(inIdx, 0, n, pcmBytes * 1_000_000L / (sr.toLong() * 2L), 0)
+                        pcmBytes += n; off += n
+                        drain(0)
+                    }
+                }
+
+                // Live phase: `recording` is cleared on release, then the queue is drained so the
+                // tail captured just before release is not lost.
+                while (recording || aacQueue.isNotEmpty()) {
+                    val chunk = aacQueue.poll(100, java.util.concurrent.TimeUnit.MILLISECONDS) ?: continue
+                    feed(chunk)
+                }
+
+                // Bounded on both halves: a codec that stops handing back buffers must fail to the
+                // fallback encoder, not spin here holding the turn open.
+                val eosBy = System.currentTimeMillis() + 2000
+                var inIdx = c.dequeueInputBuffer(100_000)
+                while (inIdx < 0 && System.currentTimeMillis() < eosBy) {
+                    drain(0); inIdx = c.dequeueInputBuffer(100_000)
+                }
+                if (inIdx < 0) throw IllegalStateException("no input buffer for EOS")
+                c.queueInputBuffer(inIdx, 0, 0, pcmBytes * 1_000_000L / (sr.toLong() * 2L),
+                    MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                val deadline = System.currentTimeMillis() + 3000
+                while (!drain(10_000) && System.currentTimeMillis() < deadline) { /* flush */ }
+
+                runCatching { codec?.stop() }; runCatching { codec?.release() }; codec = null
+                // The muxer writes the MP4 index on stop(), so the file is only valid afterwards —
+                // checking its length first would happily accept a truncated clip.
+                val stopped = muxing && runCatching { muxer?.stop() }.isSuccess
+                runCatching { muxer?.release() }; muxer = null
+                liveM4a = if (stopped && out.length() > 0) out else null
+            } catch (e: Exception) {
+                Log.w("ClawPTT", "live AAC encode failed, falling back: ${e.message}")
+                runCatching { codec?.stop() }; runCatching { codec?.release() }
+                if (muxing) runCatching { muxer?.stop() }
+                runCatching { muxer?.release() }
+                liveM4a = null
+            }
+        }.also { it.start() }
+    }
+
     private fun pcmToM4a(pcm: ByteArray, sr: Int): File? {
         if (pcm.isEmpty()) return null
         val out = File(ctx.cacheDir, "stt.m4a")
@@ -262,10 +389,14 @@ class SttEngine(private val ctx: Context, private val cfg: Config) {
     private fun whisper(url: String, auth: String, model: String = "whisper-1"): String {
         val bytes = pcm.toByteArray()
         val ms = bytes.size / 2 * 1000L / SAMPLE_RATE
-        // Compress before upload; fall back to WAV if the encoder or the endpoint won't take it.
-        val m4a = pcmToM4a(bytes, SAMPLE_RATE)
+        // Prefer the clip encoded during capture. pcmToM4a is the fallback for when that path was
+        // not running or failed, and WAV is the fallback below that: a turn is never lost to this.
+        val live = liveM4a
+        val m4a = live ?: pcmToM4a(bytes, SAMPLE_RATE)
+        val prep = android.os.SystemClock.elapsedRealtime() - releasedAtMs
         android.util.Log.i("ClawPTT", "STT captured ${bytes.size} bytes (~${ms}ms)" +
-            (m4a?.let { " → ${it.length()} bytes m4a" } ?: " (wav)") + " → $url")
+            (m4a?.let { " → ${it.length()} bytes m4a${if (live != null) " (live)" else ""}" } ?: " (wav)") +
+            " prep=${prep}ms → $url")
         return runCatching { post(url, auth, model, m4a) }
             .getOrElse { e ->
                 if (m4a == null) throw e
