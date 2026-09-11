@@ -469,7 +469,20 @@ class MainActivity : AppCompatActivity() {
                 edit("Venice voice", cfg.veniceVoice, false) { cfg.veniceVoice = it.trim(); render() }
                 return@load
             }
-            pickFromList("Voice · ${m.id}", m.voices, cfg.veniceVoice) { cfg.veniceVoice = it; render() }
+            // Grouped rather than flat: Kokoro alone lists 54 voices, and the name says nothing
+            // about the speaker unless you already know it. ♀/♂ carry the grouping so the list
+            // needs no section headers — dead weight on a 240px screen.
+            val items = m.voices
+                .sortedWith(compareBy({ VoiceGender.rank(VoiceGender.of(it)) }, { it.lowercase() }))
+                .map { v ->
+                    val label = when (VoiceGender.of(v)) {
+                        VoiceGender.FEMALE -> "♀  $v"
+                        VoiceGender.MALE -> "♂  $v"
+                        else -> "     $v"
+                    }
+                    Dialogs.Item(label, marked = v == cfg.veniceVoice) { cfg.veniceVoice = v; render() }
+                }
+            Dialogs.menu(this, "Voice · ${m.id}", items, closeLabel = "Cancel")
         }
     }
 
