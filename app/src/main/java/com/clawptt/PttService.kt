@@ -526,19 +526,24 @@ class PttService : Service() {
                 var chunkSafe = true
                 var chunkedLen = 0
 
-                val full = transport.chatStream(t, imgB64, onStatus = { tool ->
-                    // A tool call means the agent has stopped talking, so speak what's buffered
-                    // rather than holding it for a chunk boundary that may be a minute away. This
-                    // is what makes the opening "on it, let me look" audible during a long turn.
-                    // Same thread as the delta callback (the socket reader), so the buffer is safe.
-                    if (chunkTts && chunkSafe && gen == turnId) {
-                        for (s in drainSentences(sentenceBuf)) tts.enqueue(stripMarkdown(s), false)
-                        if (sentenceBuf.isNotEmpty()) {
-                            tts.enqueue(stripMarkdown(sentenceBuf.toString()), false)
-                            sentenceBuf.setLength(0)
-                        }
-                        tts.flushPending()
+                // Speak what's buffered now rather than holding it for a chunk boundary that may be a
+                // minute away. Called whenever the agent stops talking: at a tool call, and — sooner —
+                // when the gateway marks its opening line complete. Both fire on the socket reader,
+                // the same thread as the delta callback, so the buffer is safe.
+                fun speakBuffered() {
+                    if (!(chunkTts && chunkSafe && gen == turnId)) return
+                    for (s in drainSentences(sentenceBuf)) tts.enqueue(stripMarkdown(s), false)
+                    if (sentenceBuf.isNotEmpty()) {
+                        tts.enqueue(stripMarkdown(sentenceBuf.toString()), false)
+                        sentenceBuf.setLength(0)
                     }
+                    tts.flushPending()
+                }
+
+                val full = transport.chatStream(t, imgB64, onStatus = { tool ->
+                    // A tool call means the agent has stopped talking; this is what makes the opening
+                    // "on it, let me look" audible during a long turn.
+                    speakBuffered()
                     // Broadcast tool activity on its own channel. It must NOT be gated on THINKING:
                     // agents routinely write a sentence, then call a tool, then keep writing, and by
                     // then the state is SPEAKING. A blank name clears the line.
@@ -554,7 +559,7 @@ class PttService : Service() {
                         main.post { sendBroadcast(Intent(ACTION_IMAGE).setPackage(packageName)
                             .putExtra("path", path)) }
                     }
-                }) { delta ->
+                }, onSegmentEnd = { speakBuffered() }) { delta ->
                     if (gen != turnId) return@chatStream      // canceled mid-stream: stop updating/speaking
                     sb.append(delta); streamAccum = sb.toString()
                     val now = SystemClock.elapsedRealtime()

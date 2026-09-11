@@ -22,13 +22,16 @@ interface ChatTransport {
      * [onStatus] receives a short label for live agent activity — a tool name/title — for the
      * "🔧 …" line. [onDelta] receives incremental text. [onImage] receives the local path of an image
      * the agent sent back (a generated picture, say); only the socket transport can produce these,
-     * since the HTTP surface has no way to return media.
+     * since the HTTP surface has no way to return media. [onSegmentEnd] fires when the agent has
+     * finished a complete utterance and gone quiet — its opening line before a tool call — so
+     * anything buffered for speech should be spoken now rather than held for more text.
      */
     fun chatStream(
         userText: String,
         imageB64: String? = null,
         onStatus: (String) -> Unit = {},
         onImage: (String) -> Unit = {},
+        onSegmentEnd: () -> Unit = {},
         onDelta: (String) -> Unit,
     ): String
 

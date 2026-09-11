@@ -43,7 +43,16 @@ class WsTransport(
         @Volatile var onDelta: ((String) -> Unit)? = null
         @Volatile var onStatus: ((String) -> Unit)? = null
         @Volatile var onImage: ((String) -> Unit)? = null
+        @Volatile var onSegmentEnd: (() -> Unit)? = null
         @Volatile var lastStatusAt = 0L
+        /** Preamble items seen — the gateway's own marker for text written before a tool call. */
+        @Volatile var preambles = 0
+        /** This run's opening line comes from preamble items rather than chat text; see onPreamble. */
+        @Volatile var usePreambles = false
+        /** A preamble line was shown, so the next text must start a new paragraph. */
+        @Volatile var sepPending = false
+        /** Chat characters passed through to [text]; the rest of [raw] was withheld as commentary. */
+        @Volatile var fromChat = 0
     }
 
     @Volatile private var run: Run? = null
@@ -76,6 +85,7 @@ class WsTransport(
         imageB64: String?,
         onStatus: (String) -> Unit,
         onImage: (String) -> Unit,
+        onSegmentEnd: () -> Unit,
         onDelta: (String) -> Unit,
     ): String {
         if (!ws.ensureConnected()) {
@@ -91,6 +101,7 @@ class WsTransport(
             this.onDelta = onDelta
             this.onStatus = onStatus
             this.onImage = onImage
+            this.onSegmentEnd = onSegmentEnd
         }
         run = r
 
@@ -247,8 +258,17 @@ class WsTransport(
         if (r.suppressing) return                // may turn out to be commentary — see [closeSegment]
         val tail = full.substring(prev.length)
         if (tail.isEmpty()) return
-        r.text += tail
-        runCatching { r.onDelta?.invoke(tail) }
+        r.fromChat += tail.length
+        var out = tail
+        if (r.sepPending) {
+            // After a preamble line the first chat text starts a new paragraph instead of running on.
+            val t = tail.trimStart()
+            if (t.isEmpty()) return            // hold the break for the first real text
+            r.sepPending = false
+            out = "\n\n$t"
+        }
+        r.text += out
+        runCatching { r.onDelta?.invoke(out) }
     }
 
     /**
@@ -259,6 +279,8 @@ class WsTransport(
      * one cumulative string (verified on the wire). Tool calls are the only boundary available, and
      * they line up exactly: what precedes the first one is the "on it, let me look" acknowledgement,
      * what sits between tool calls is narration, and what follows the last one is the answer.
+     * From 9.3 the opening line no longer comes through chat at all — it arrives as a preamble item,
+     * handled by [onPreamble] — but these boundaries still decide what else is shown.
      *
      * So the opening segment streams live — it is the early spoken reply while tools run — and every
      * later segment is withheld until the run ends. A segment that a further tool call follows was
@@ -282,12 +304,19 @@ class WsTransport(
         if (!r.suppressing) return
         val answer = segment(r, r.segStart).ifBlank { lastWithheldSegment(r) }
         if (answer.isBlank()) return
-        val add = if (r.text.isBlank()) answer.trimStart() else answer
+        val add = when {
+            r.text.isBlank() -> answer.trimStart()
+            r.sepPending -> "\n\n" + answer.trimStart()   // after a preamble line: a new paragraph
+            else -> answer
+        }
+        r.sepPending = false
+        r.fromChat += answer.length
         r.text += add
         r.suppressing = false                    // a late `final` after this must not re-suppress
         runCatching { r.onDelta?.invoke(add) }
-        Log.i(TAG, "reply: ${r.text.length} chars kept of ${r.raw.length} " +
-            "(${r.bounds.size} segment(s), ${r.raw.length - r.text.length} dropped as commentary)")
+        Log.i(TAG, "reply: ${r.text.length} chars kept, ${r.raw.length - r.fromChat} of ${r.raw.length} " +
+            "chat chars dropped as commentary (${r.bounds.size} segment(s)); ${r.preambles} preamble " +
+            "item(s)${if (r.usePreambles) ", opening line from preamble" else ""}")
     }
 
     private fun segment(r: Run, from: Int): String =
@@ -337,6 +366,40 @@ class WsTransport(
      * "<tool> <detail>" suffix — only appears on `result`. So we build the label ourselves and
      * truncate hard: tool arguments can be a whole file body, and this lands on a 480px strip.
      */
+    /**
+     * The opening "on it, let me look" line, delivered as the gateway's own preamble item.
+     *
+     * Until 9.x the text an agent writes before its first tool call arrived twice — as `chat`
+     * deltas, which [emit] streams as the opening segment, and as an `item` event of kind
+     * `preamble`. From 9.3 it arrives only as the item: four tool calls now log `2 segments,
+     * 0 dropped`, meaning no chat text at all before the last tool, so nothing was spoken while
+     * tools ran. The item is the better source anyway — its emitter flushes it as "a complete
+     * pre-tool text segment… so channels can safely create their first notification"
+     * (`cli-runner/execute-events.ts`), which is exactly what the segment heuristic approximates.
+     *
+     * Decided once per run: if chat already carried text when the first preamble arrives, this
+     * gateway still sends the line both ways, so preambles are ignored and nothing is said twice.
+     * Only `phase: end` is used; it carries the complete text in `progressText`.
+     */
+    private fun onPreamble(r: Run, data: JSONObject) {
+        val line = data.optString("progressText").trim()
+        val first = r.preambles == 0
+        r.preambles++
+        if (first) r.usePreambles = r.raw.isBlank()
+        Log.i(TAG, "preamble #${r.preambles} chars=${line.length} used=${r.usePreambles}" +
+            if (line.isEmpty()) " keys=${data.keys().asSequence().toList()}" else "")
+        if (!r.usePreambles || line.isEmpty()) return
+        // Later preambles are narration between tool calls: shown only when commentary is not hidden.
+        if (!first && cfg.hideCommentary) return
+        val add = if (r.text.isBlank()) line else "\n\n$line"
+        r.text += add
+        r.sepPending = true
+        runCatching { r.onDelta?.invoke(add) }
+        // A preamble ends only once the line is complete and a tool call is next, so speak it now —
+        // waiting for the tool event cost 1.6s on the turn that proved this (51.75 → 53.33).
+        runCatching { r.onSegmentEnd?.invoke() }
+    }
+
     private fun onAgent(r: Run, payload: JSONObject) {
         val stream = payload.optString("stream")
         if (stream == "error" && payload.optJSONObject("data")?.optString("reason") == "seq gap") {
@@ -346,6 +409,12 @@ class WsTransport(
         }
         if (payload.optBoolean("isHeartbeat", false)) return
         val data = payload.optJSONObject("data") ?: return
+
+        // The opening line: from 9.3 it arrives only as this item, never as chat text. See [onPreamble].
+        if (stream == "item" && data.optString("kind") == "preamble") {
+            if (data.optString("phase") == "end") onPreamble(r, data)
+            return
+        }
 
         // Before any label/coalescing early-return below: every tool start must close a segment.
         if (cfg.hideCommentary && stream == "tool" && data.optString("phase") == "start") closeSegment(r)

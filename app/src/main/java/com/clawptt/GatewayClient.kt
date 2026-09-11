@@ -44,9 +44,11 @@ class GatewayClient(private val cfg: Config) : ChatTransport {
      * Streams the reply via SSE. Calls onDelta for each token as it arrives; returns the full
      * text when the stream ends. Blocking; call off the main thread.
      */
-    // onImage is unused here: the HTTP surface cannot return media at all — that is WS-only.
+    // onImage and onSegmentEnd are unused here: the HTTP surface cannot return media, and has no
+    // preamble items to mark the end of an utterance — both are WS-only.
     override fun chatStream(userText: String, imageB64: String?, onStatus: (String) -> Unit,
-                            onImage: (String) -> Unit, onDelta: (String) -> Unit): String =
+                            onImage: (String) -> Unit, onSegmentEnd: () -> Unit,
+                            onDelta: (String) -> Unit): String =
         chatCompletionsStream(userText, imageB64, onStatus, onDelta)
 
     // ---------------------------------------------------------------------------------------------
